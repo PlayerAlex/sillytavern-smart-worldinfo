@@ -1,0 +1,13 @@
+{
+    "display_name": "Smart World Info 智能世界书",
+    "loading_order": 50,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "PlayerAlex",
+    "version": "2.0.0",
+    "homePage": "https://github.com/PlayerAlex/sillytavern-smart-worldinfo",
+    "auto_update": true,
+    "generate_interceptor": "smartWorldInfoInterceptor"
+}

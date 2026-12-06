@@ -1,0 +1,810 @@
+/* ==========================================================================
+   Smart World Info v2.0 — Pure Monochrome OLED Styles
+   Strictly scoped to #smart-wi-strip, #smart-wi-modal & its own Popup dialog
+   ========================================================================== */
+
+/* --- World Info Top Strip: strictly 1 clean non-wrapping line --- */
+#smart-wi-strip.swi-wi-strip {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 10px 2px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+#smart-wi-strip .swi-wi-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+#smart-wi-strip .swi-wi-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+#smart-wi-strip .swi-wi-badge {
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  color: #8e8e98;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+#smart-wi-strip .swi-wi-badge.is-on {
+  color: #f4f4f6;
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+#smart-wi-strip .swi-wi-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+#smart-wi-strip .swi-wi-btn,
+#smart-wi-strip .swi-wi-btn-icon {
+  margin: 0;
+  width: auto;
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+#smart-wi-strip .swi-wi-btn-icon {
+  padding: 4px 8px;
+}
+
+/* --- Own Popup Container Override (pure neutral OLED charcoal) --- */
+dialog.popup:has(#smart-wi-modal) {
+  background: #18181b !important;
+  border: 1px solid rgba(255, 255, 255, 0.10) !important;
+  border-radius: 14px !important;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72) !important;
+  color: #f2f2f5 !important;
+}
+
+dialog.popup:has(#smart-wi-modal) .popup-body,
+dialog.popup:has(#smart-wi-modal) .popup-content {
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+dialog.popup:has(#smart-wi-modal) ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+dialog.popup:has(#smart-wi-modal) ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.20) !important;
+  border-radius: 999px;
+}
+
+dialog.popup:has(#smart-wi-modal) ::-webkit-scrollbar-track {
+  background: transparent !important;
+}
+
+dialog.popup:has(#smart-wi-modal) .popup-button-close {
+  color: #a1a1aa !important;
+  background: transparent !important;
+  border: none !important;
+}
+
+dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
+  color: #ffffff !important;
+}
+
+/* --- Modal Interior (Monochrome OLED) --- */
+#smart-wi-modal.swi-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  text-align: left;
+  color: #f2f2f5;
+  padding: 2px 2px 8px 2px;
+}
+
+#smart-wi-modal .text_pole {
+  background: #111114 !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  color: #f2f2f5 !important;
+  border-radius: 8px !important;
+  box-shadow: none !important;
+}
+
+#smart-wi-modal .text_pole:focus {
+  border-color: rgba(255, 255, 255, 0.38) !important;
+  outline: none !important;
+}
+
+#smart-wi-modal .menu_button {
+  background: #27272b !important;
+  border: 1px solid rgba(255, 255, 255, 0.10) !important;
+  color: #ececef !important;
+  border-radius: 8px !important;
+  box-shadow: none !important;
+}
+
+#smart-wi-modal .menu_button:hover {
+  background: #323238 !important;
+  border-color: rgba(255, 255, 255, 0.20) !important;
+}
+
+#smart-wi-modal .menu_button.swi-btn-primary {
+  background: #f4f4f6 !important;
+  border-color: #f4f4f6 !important;
+  color: #141417 !important;
+  font-weight: 600;
+}
+
+#smart-wi-modal .menu_button.swi-btn-primary:hover {
+  background: #ffffff !important;
+  color: #09090b !important;
+}
+
+#smart-wi-modal .swi-top {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+#smart-wi-modal .swi-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-right: 34px;
+}
+
+#smart-wi-modal .swi-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+#smart-wi-modal .swi-brand-star {
+  color: #d4d4d8;
+  font-size: 1.05em;
+}
+
+#smart-wi-modal .swi-brand-title {
+  font-size: 1.12em;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: #ffffff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 5-Column Equal Segmented Tab Bar */
+#smart-wi-modal .swi-segbar {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: #111114;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+#smart-wi-modal .swi-segbar__btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: #8e8e98;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 7px 4px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
+}
+
+#smart-wi-modal .swi-segbar__btn:hover {
+  color: #e4e4e7;
+}
+
+#smart-wi-modal .swi-segbar__btn.is-active {
+  background: #2b2b31;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+/* Groups & Flat Setting Rows */
+#smart-wi-modal .swi-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+#smart-wi-modal .swi-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#smart-wi-modal .swi-group-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #d4d4d8;
+  padding-left: 8px;
+  border-left: 2.5px solid rgba(255, 255, 255, 0.55);
+}
+
+#smart-wi-modal .swi-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+#smart-wi-modal .swi-group > .swi-row:last-child {
+  border-bottom: 0;
+}
+
+#smart-wi-modal .swi-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+#smart-wi-modal .swi-row-label {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #f2f2f5;
+}
+
+#smart-wi-modal .swi-row-desc {
+  font-size: 11.5px;
+  color: #8e8e98;
+  line-height: 1.45;
+}
+
+#smart-wi-modal .swi-row-ctrl {
+  flex: 0 0 220px;
+  min-width: 0;
+}
+
+#smart-wi-modal .swi-row-ctrl .text_pole {
+  width: 100%;
+  margin: 0;
+}
+
+@media screen and (max-width: 600px) {
+  #smart-wi-modal .swi-row:not(.swi-row-check) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  #smart-wi-modal .swi-row-ctrl {
+    flex: 1 1 auto;
+    width: 100%;
+  }
+}
+
+/* Subpanels & Parameter Tiles */
+#smart-wi-modal .swi-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 9px;
+  background: #202024;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+#smart-wi-modal .swi-num-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+#smart-wi-modal .swi-num-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media screen and (max-width: 520px) {
+  #smart-wi-modal .swi-num-grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+#smart-wi-modal .swi-num-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: #202024;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  min-width: 0;
+}
+
+#smart-wi-modal .swi-num-tile__k {
+  font-size: 12px;
+  font-weight: 500;
+  color: #e4e4e7;
+}
+
+#smart-wi-modal .swi-num-tile__hint {
+  font-size: 11px;
+  color: #7c7c86;
+}
+
+#smart-wi-modal .swi-num-tile .text_pole {
+  width: 100%;
+  margin: 0;
+}
+
+/* Stacked Fields & Input Bars */
+#smart-wi-modal .swi-stack-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+#smart-wi-modal .swi-stack-field > label {
+  font-size: 12px;
+  color: #a1a1aa;
+}
+
+#smart-wi-modal .swi-stack-field .text_pole {
+  width: 100%;
+  margin: 0;
+}
+
+#smart-wi-modal .swi-input-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+#smart-wi-modal .swi-input-bar > .text_pole {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+#smart-wi-modal .swi-fit-btn,
+#smart-wi-modal .swi-btn-primary {
+  margin: 0;
+  width: auto;
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding: 6px 12px;
+}
+
+/* --- Prompt Segments (shujuku AcuPromptSegments style, monochrome OLED) --- */
+#smart-wi-modal .swi-prompts-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+#smart-wi-modal .swi-prompts-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+#smart-wi-modal .swi-var-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+#smart-wi-modal .swi-var-label {
+  font-size: 11.5px;
+  color: #8e8e98;
+}
+
+#smart-wi-modal .swi-var-chip {
+  cursor: pointer;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  background: #27272b;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  color: #e4e4e7;
+}
+
+#smart-wi-modal .swi-var-chip:hover {
+  background: #323238;
+  color: #ffffff;
+}
+
+#smart-wi-modal .swi-prompt-segs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+#smart-wi-modal .swi-prompt-segs__add {
+  display: flex;
+  justify-content: center;
+}
+
+#smart-wi-modal .swi-prompt-segs__add-btn {
+  margin: 0;
+  width: auto;
+  padding: 5px 14px;
+  font-size: 12.5px;
+}
+
+#smart-wi-modal .swi-prompt-segs__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+#smart-wi-modal .swi-prompt-segs__item {
+  border: 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+  background: transparent;
+  padding: 0 0 12px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#smart-wi-modal .swi-prompt-segs__item:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+#smart-wi-modal .swi-prompt-segs__item.is-disabled .swi-prompt-segs__textarea {
+  opacity: 0.4;
+}
+
+#smart-wi-modal .swi-prompt-segs__item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#smart-wi-modal .swi-prompt-segs__index {
+  font-size: 11.5px;
+  color: #8e8e98;
+  min-width: 24px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+#smart-wi-modal .swi-prompt-segs__enable {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  color: #d4d4d8;
+  cursor: pointer;
+}
+
+#smart-wi-modal .swi-prompt-segs__role {
+  flex: 0 1 124px;
+  min-width: 96px;
+  margin: 0;
+  padding: 3px 8px;
+  font-size: 12.5px;
+}
+
+#smart-wi-modal .swi-prompt-segs__actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+#smart-wi-modal .swi-seg-act {
+  margin: 0;
+  width: auto;
+  min-width: 28px;
+  min-height: 26px;
+  padding: 3px 7px;
+  font-size: 12px;
+}
+
+#smart-wi-modal .swi-seg-act.disabled {
+  opacity: 0.3;
+  pointer-events: none;
+}
+
+#smart-wi-modal .swi-prompt-segs__textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+#smart-wi-modal .swi-prompt-segs__empty {
+  padding: 14px 0;
+  text-align: center;
+  font-size: 12.5px;
+  color: #8e8e98;
+}
+
+/* --- Diagnostics Dashboard --- */
+#smart-wi-modal .swi-diag-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+#smart-wi-modal .swi-diag-area {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#smart-wi-modal .swi-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+
+@media screen and (max-width: 480px) {
+  #smart-wi-modal .swi-kpi-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+#smart-wi-modal .swi-kpi {
+  padding: 10px 8px;
+  border-radius: 8px;
+  background: #202024;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  text-align: center;
+}
+
+#smart-wi-modal .swi-kpi__v {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: #d4d4d8;
+}
+
+#smart-wi-modal .swi-kpi.is-bright .swi-kpi__v {
+  color: #ffffff;
+}
+
+#smart-wi-modal .swi-kpi__k {
+  font-size: 11px;
+  color: #8e8e98;
+  margin-top: 2px;
+}
+
+#smart-wi-modal .swi-diag-meta {
+  font-size: 12px;
+  color: #9898a2;
+  line-height: 1.5;
+}
+
+#smart-wi-modal .swi-diag-warn {
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.10);
+  border: 1px solid rgba(251, 191, 36, 0.22);
+}
+
+#smart-wi-modal .swi-diag-empty {
+  padding: 16px 8px;
+  text-align: center;
+  font-size: 12.5px;
+  color: #8e8e98;
+}
+
+#smart-wi-modal .swi-diag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+#smart-wi-modal .swi-diag-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: #202024;
+  font-size: 12.5px;
+}
+
+#smart-wi-modal .swi-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+#smart-wi-modal .swi-tag-bright {
+  color: #141417;
+  background: #e4e4e7;
+  font-weight: 600;
+}
+
+#smart-wi-modal .swi-tag-mid {
+  color: #f2f2f5;
+  background: #35353c;
+}
+
+#smart-wi-modal .swi-tag-muted {
+  color: #9898a2;
+  background: #27272b;
+}
+
+#smart-wi-modal .swi-diag-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #f2f2f5;
+}
+
+#smart-wi-modal .swi-diag-score {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: #8e8e98;
+  flex-shrink: 0;
+}
+
+#smart-wi-modal .swi-raw summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: #a1a1aa;
+}
+
+#smart-wi-modal .swi-raw pre {
+  margin: 6px 0 0 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: #111114;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #d4d4d8;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+/* --- Lore Cards Viewer & Editor Tab --- */
+#smart-wi-modal .swi-cards-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+#smart-wi-modal .swi-cards-search {
+  flex: 1 1 150px;
+  min-width: 0;
+  margin: 0;
+}
+
+#smart-wi-modal .swi-cards-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 420px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+#smart-wi-modal .swi-card-item {
+  border-radius: 9px;
+  background: #202024;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#smart-wi-modal .swi-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+#smart-wi-modal .swi-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+#smart-wi-modal .swi-card-world {
+  font-size: 11px;
+  color: #7c7c86;
+}
+
+#smart-wi-modal .swi-card-head-acts {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+#smart-wi-modal .swi-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #d4d4d8;
+}
+
+#smart-wi-modal .swi-card-kv {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+#smart-wi-modal .swi-card-k {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #8e8e98;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  margin-top: 1px;
+}
+
+#smart-wi-modal .swi-card-v {
+  min-width: 0;
+  word-break: break-word;
+}
+
+#smart-wi-modal .swi-card-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+#smart-wi-modal .swi-card-edit .text_pole {
+  width: 100%;
+  margin: 0;
+  font-size: 12px;
+  padding: 6px 8px;
+}

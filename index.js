@@ -36,6 +36,34 @@ const PINS_KEY = 'smartWorldInfoPins';
 const PROMPT_KEY_L1 = 'smart_wi_tier_brief';
 const PROMPT_KEY_L0 = 'smart_wi_tier_roster';
 
+const VIRTUAL_WORLD_NAME = '__swi_virtual__';
+const VIRTUAL_L1_KEY = `${VIRTUAL_WORLD_NAME}.l1`;
+const VIRTUAL_L0_KEY = `${VIRTUAL_WORLD_NAME}.l0`;
+
+const WI_POS = {
+    before: 0,
+    after: 1,
+    ANTop: 2,
+    ANBottom: 3,
+    atDepth: 4,
+    EMTop: 5,
+    EMBottom: 6,
+    outlet: 7,
+};
+
+const WI_POS_LABELS = {
+    0: '角色定义前',
+    1: '角色定义后',
+    2: '作者注释前',
+    3: '作者注释后',
+    4: '聊天深度 @D',
+    5: '示例对话前',
+    6: '示例对话后',
+    7: 'Outlet',
+};
+
+const ROLE_LABELS = { 0: 'SYSTEM', 1: 'USER', 2: 'ASSISTANT' };
+
 const V2_DEFAULT_SYSTEM_PROMPT =
     '你是一个纯客观的「前瞻式设定文档索引路由器」。请结合当前剧情状态与最近对话，不仅识别已提及的条目，还要前瞻预判本轮主模型最可能自然引入的人物、地点或规则：核心直接涉及或即将登场的放入 full（注入完整正文），仅顺带提及或作为背景/百科参考的放入 brief（注入精华摘要）。不做故事续写、不做道德评判，仅输出纯 JSON：{"full":[0,2],"brief":[5]}，无相关输出 {"full":[],"brief":[]}。';
 
@@ -83,8 +111,13 @@ const DEFAULT_SETTINGS = Object.freeze({
     contextDepth: 4,
     l1BriefChars: 160,
     l0CardChars: 48,
-    auxPosition: 'after', // 'after' | 'before' | 'depth'
+    auxPosition: 'wi_after', // 'wi_after' | 'after_entry' | 'wi_before' | 'custom_wi' | 'depth' | 'after' | 'before'
+    auxAnchorKey: '',
+    auxAnchorTitle: '',
+    auxCustomWiPos: WI_POS.after,
     auxDepth: 4,
+    auxRole: 0, // 0=SYSTEM, 1=USER, 2=ASSISTANT
+    auxOrder: 999,
     l0Header: DEFAULT_L0_HEADER,
     // Read-only DB linkage & ACU hard isolation
     useDatabaseContext: true,
@@ -434,8 +467,12 @@ function isStructuralWrapperEntry(entry) {
  *   - 'pinned'   : 常驻全段 (always full text — worldview, rules, core locations, wrappers, manual 📌)
  *   - 'dynamic'  : 动态景深 (flows continuously 0..100° across L2 / L1 / L0)
  */
+function isVirtualAuxEntry(entry) {
+    return Boolean(entry && entry.world === VIRTUAL_WORLD_NAME);
+}
+
 function resolveEntryRole(entry, s = getSettings()) {
-    if (!entry || entry.disable == true) return { role: 'disabled', reason: 'disabled', manual: null };
+    if (!entry || entry.disable == true || isVirtualAuxEntry(entry)) return { role: 'disabled', reason: 'disabled', manual: null };
     if (isAcuPrefixEntry(entry)) return { role: 'acu', reason: 'acu_prefix', manual: null };
 
     const key = getEntryKey(entry);
@@ -1150,18 +1187,152 @@ function buildL0HorizonBlock(plan, allFullKeys, l1IncludedKeys) {
     return { text, count: lines.length, totalPoolRemaining: remaining.length, chars: text.length, includedKeys };
 }
 
-function applyAuxExtensionPrompts(l1Block, l0Block) {
-    const s = getSettings();
-    let position = extension_prompt_types.IN_PROMPT;
-    let depth = 0;
-    if (s.auxPosition === 'before') {
-        position = extension_prompt_types.BEFORE_PROMPT;
-    } else if (s.auxPosition === 'depth') {
-        position = extension_prompt_types.IN_CHAT;
-        depth = Math.max(0, Math.min(20, Number(s.auxDepth) || 4));
+function resolveAuxPlacement(s, sortedEntries = []) {
+    const posMode = s.auxPosition || 'wi_after';
+    const safeOrder = Number.isFinite(Number(s.auxOrder)) ? Math.max(0, Math.min(9999, Number(s.auxOrder))) : 999;
+    const safeDepth = Math.max(0, Math.min(20, Number(s.auxDepth ?? 4)));
+    const safeRole = [0, 1, 2].includes(Number(s.auxRole)) ? Number(s.auxRole) : 0;
+
+    if (posMode === 'after_entry') {
+        const cleanEntries = (sortedEntries || []).filter((e) => e && !isVirtualAuxEntry(e));
+        let anchor = null;
+        if (s.auxAnchorKey) {
+            anchor = cleanEntries.find((e) => getEntryKey(e) === s.auxAnchorKey) || null;
+        }
+        const titleQuery = String(s.auxAnchorTitle || '').trim().toLowerCase();
+        if (!anchor && titleQuery) {
+            anchor = cleanEntries.find((e) => getEntryTitle(e).toLowerCase() === titleQuery)
+                || cleanEntries.find((e) => getEntryTitle(e).toLowerCase().includes(titleQuery))
+                || null;
+        }
+        if (anchor) {
+            const wiPos = Number.isInteger(Number(anchor.position)) ? Number(anchor.position) : WI_POS.after;
+            const depth = Number.isFinite(Number(anchor.depth)) ? Number(anchor.depth) : 4;
+            const role = [0, 1, 2].includes(Number(anchor.role)) ? Number(anchor.role) : 0;
+            const anchorOrder = Number.isFinite(Number(anchor.order)) ? Number(anchor.order) : 100;
+            const order = Number((anchorOrder + 0.01).toFixed(4));
+            const posText = WI_POS_LABELS[wiPos] || `位置${wiPos}`;
+            const extra = wiPos === WI_POS.atDepth ? ` @D${depth}/${ROLE_LABELS[role]}` : '';
+            return {
+                mode: 'wi',
+                position: wiPos,
+                depth,
+                role,
+                order,
+                outletName: anchor.outletName || '',
+                anchorFound: true,
+                label: `紧跟「${getEntryTitle(anchor)}」后（${posText}${extra} · 顺序 ${order}）`,
+            };
+        }
+        return {
+            mode: 'wi',
+            position: WI_POS.after,
+            depth: 4,
+            role: 0,
+            order: safeOrder,
+            outletName: '',
+            anchorFound: false,
+            label: titleQuery
+                ? `未找到锚点「${s.auxAnchorTitle}」，已自动回退到角色定义后（顺序 ${safeOrder}）`
+                : `未选择锚点条目，暂注入至角色定义后（顺序 ${safeOrder}）`,
+        };
     }
-    setExtensionPrompt(PROMPT_KEY_L1, l1Block?.text || '', position, depth, false, extension_prompt_roles.SYSTEM);
-    setExtensionPrompt(PROMPT_KEY_L0, l0Block?.text || '', position, depth, false, extension_prompt_roles.SYSTEM);
+
+    if (posMode === 'wi_after') {
+        return {
+            mode: 'wi',
+            position: WI_POS.after,
+            depth: 4,
+            role: 0,
+            order: safeOrder,
+            outletName: '',
+            label: `角色定义后（顺序 ${safeOrder}）`,
+        };
+    }
+
+    if (posMode === 'wi_before') {
+        return {
+            mode: 'wi',
+            position: WI_POS.before,
+            depth: 4,
+            role: 0,
+            order: safeOrder,
+            outletName: '',
+            label: `角色定义前（顺序 ${safeOrder}）`,
+        };
+    }
+
+    if (posMode === 'custom_wi') {
+        const wiPos = Number.isInteger(Number(s.auxCustomWiPos)) ? Number(s.auxCustomWiPos) : WI_POS.after;
+        const posText = WI_POS_LABELS[wiPos] || `位置${wiPos}`;
+        const extra = wiPos === WI_POS.atDepth ? ` @D${safeDepth}/${ROLE_LABELS[safeRole]}` : '';
+        return {
+            mode: 'wi',
+            position: wiPos,
+            depth: safeDepth,
+            role: safeRole,
+            order: safeOrder,
+            outletName: '',
+            label: `自定义世界书（${posText}${extra} · 顺序 ${safeOrder}）`,
+        };
+    }
+
+    if (posMode === 'before') {
+        return {
+            mode: 'ext',
+            extPos: extension_prompt_types.BEFORE_PROMPT,
+            depth: 0,
+            role: extension_prompt_roles.SYSTEM,
+            label: '提示词前（扩展注入）',
+        };
+    }
+
+    if (posMode === 'depth') {
+        return {
+            mode: 'ext',
+            extPos: extension_prompt_types.IN_CHAT,
+            depth: safeDepth,
+            role: safeRole,
+            label: `聊天深度 @D${safeDepth}/${ROLE_LABELS[safeRole]}（扩展注入）`,
+        };
+    }
+
+    return {
+        mode: 'ext',
+        extPos: extension_prompt_types.IN_PROMPT,
+        depth: 0,
+        role: extension_prompt_roles.SYSTEM,
+        label: '提示词后（扩展注入）',
+    };
+}
+
+function createVirtualWiEntry(uid, comment, content, placement, orderOffset = 0) {
+    return {
+        world: VIRTUAL_WORLD_NAME,
+        uid,
+        comment,
+        content,
+        position: placement.position,
+        depth: placement.depth,
+        role: placement.role,
+        order: Number((placement.order + orderOffset).toFixed(4)),
+        outletName: placement.outletName || '',
+        disable: false,
+        constant: false,
+        sticky: 0,
+        cooldown: 0,
+        delay: 0,
+    };
+}
+
+function applyAuxExtensionPrompts(l1Block, l0Block, placement = null) {
+    const p = placement || resolveAuxPlacement(getSettings(), []);
+    if (p.mode !== 'ext') {
+        clearAuxExtensionPrompts();
+        return;
+    }
+    setExtensionPrompt(PROMPT_KEY_L1, l1Block?.text || '', p.extPos, p.depth, false, p.role);
+    setExtensionPrompt(PROMPT_KEY_L0, l0Block?.text || '', p.extPos, p.depth, false, p.role);
 }
 
 function clearAuxExtensionPrompts() {
@@ -1289,7 +1460,8 @@ async function runHeatLODPlan({
         };
         if (testMode) {
             const l0Preview = buildL0HorizonBlock(emptyPlan, pinnedKeySet, null);
-            recordHeatDiagnostics(emptyPlan, pinnedEntries, null, l0Preview);
+            const placement = resolveAuxPlacement(s, sortedEntries);
+            recordHeatDiagnostics(emptyPlan, pinnedEntries, null, l0Preview, placement);
         }
         return emptyPlan;
     }
@@ -1607,7 +1779,8 @@ async function runHeatLODPlan({
         const fullSet = new Set([...pinnedKeySet, ...l2Keys]);
         const l1Block = buildL1BriefBlock(plan, fullSet);
         const l0Block = buildL0HorizonBlock(plan, fullSet, l1Block?.includedKeys || l1Keys);
-        recordHeatDiagnostics(plan, [...pinnedEntries, ...l2Items.map((x) => x.entry)], l1Block, l0Block);
+        const placement = resolveAuxPlacement(s, sortedEntries);
+        recordHeatDiagnostics(plan, [...pinnedEntries, ...l2Items.map((x) => x.entry)], l1Block, l0Block, placement);
     }
 
     return plan;
@@ -1637,7 +1810,12 @@ async function smartWorldInfoInterceptor(coreChat, contextSize, abort, type) {
         const fullSet = new Set([...plan.pinnedKeySet, ...plan.l2Keys]);
         const l1Block = buildL1BriefBlock(plan, fullSet);
         const l0Block = buildL0HorizonBlock(plan, fullSet, l1Block?.includedKeys || null);
-        applyAuxExtensionPrompts(l1Block, l0Block);
+        const placement = resolveAuxPlacement(getSettings(), sortedEntries);
+        if (placement.mode === 'ext') {
+            applyAuxExtensionPrompts(l1Block, l0Block, placement);
+        } else {
+            clearAuxExtensionPrompts();
+        }
     } catch (err) {
         console.warn('[SmartWorldInfo] interceptor warning:', err);
         pendingInterceptorPlan = null;
@@ -1648,6 +1826,10 @@ globalThis.smartWorldInfoInterceptor = smartWorldInfoInterceptor;
 async function onWorldInfoScanDone(args) {
     try {
         if (!args || !args.activated || !(args.activated.entries instanceof Map)) return;
+        // Always strip previous-pass virtual L1/L0 entries before processing
+        args.activated.entries.delete(VIRTUAL_L1_KEY);
+        args.activated.entries.delete(VIRTUAL_L0_KEY);
+
         const eff = resolveEffectiveMode();
         const isFinalPass = !args.state?.next;
 
@@ -1698,6 +1880,7 @@ async function onWorldInfoScanDone(args) {
         // 1. Prune dynamic entries not in L2 (even if originally marked constant in legacy ST!)
         //    Always preserve 100% ACU entries, Pinned Full entries, @@activate, and active native sticky.
         for (const [key, entry] of [...args.activated.entries.entries()]) {
+            if (isVirtualAuxEntry(entry)) continue;
             if (isAcuPrefixEntry(entry)) continue;
             if (plan.pinnedKeySet.has(key)) continue;
             if (Array.isArray(entry.decorators) && entry.decorators.includes('@@activate')) continue;
@@ -1728,12 +1911,32 @@ async function onWorldInfoScanDone(args) {
             }
         }
 
-        // 4. On final scan pass, apply exact zero-overlap L1 Brief + L0 Horizon & record Heat Radar
+        // 4. On final scan pass, apply exact zero-overlap L1 Brief + L0 Horizon (native WI slot or ext prompt)
         if (isFinalPass) {
+            const realActivatedSnapshot = [...args.activated.entries.values()];
             const l1Block = buildL1BriefBlock(plan, args.activated.entries);
             const l0Block = buildL0HorizonBlock(plan, args.activated.entries, l1Block?.includedKeys || null);
-            applyAuxExtensionPrompts(l1Block, l0Block);
-            recordHeatDiagnostics(plan, [...args.activated.entries.values()], l1Block, l0Block);
+            const placement = resolveAuxPlacement(getSettings(), sorted);
+
+            if (placement.mode === 'wi') {
+                clearAuxExtensionPrompts();
+                if (l1Block?.text) {
+                    args.activated.entries.set(
+                        VIRTUAL_L1_KEY,
+                        createVirtualWiEntry('l1', '[SmartWI] L1 中景精华摘要', l1Block.text, placement, 0),
+                    );
+                }
+                if (l0Block?.text) {
+                    args.activated.entries.set(
+                        VIRTUAL_L0_KEY,
+                        createVirtualWiEntry('l0', '[SmartWI] L0 远景名片', l0Block.text, placement, 0.01),
+                    );
+                }
+            } else {
+                applyAuxExtensionPrompts(l1Block, l0Block, placement);
+            }
+
+            recordHeatDiagnostics(plan, realActivatedSnapshot, l1Block, l0Block, placement);
             if (isRealGen) pendingInterceptorPlan = null;
         }
     } catch (err) {
@@ -1741,7 +1944,7 @@ async function onWorldInfoScanDone(args) {
     }
 }
 
-function recordHeatDiagnostics(plan, activatedFullEntries, l1Block, l0Block) {
+function recordHeatDiagnostics(plan, activatedFullEntries, l1Block, l0Block, placement = null) {
     if (!plan) return;
     if (plan.isDryRun && lastDiagnostics && !lastDiagnostics.isDryRun && !lastDiagnostics.testMode) return;
 
@@ -1779,7 +1982,7 @@ function recordHeatDiagnostics(plan, activatedFullEntries, l1Block, l0Block) {
 
     // 3. ACU database entries that were activated natively
     for (const entry of (activatedFullEntries || [])) {
-        if (isAcuPrefixEntry(entry)) {
+        if (!isVirtualAuxEntry(entry) && isAcuPrefixEntry(entry)) {
             radarItems.push({
                 title: getEntryTitle(entry),
                 world: entry.world || '',
@@ -1794,6 +1997,7 @@ function recordHeatDiagnostics(plan, activatedFullEntries, l1Block, l0Block) {
 
     recordDiagnosticsObject({
         ...plan,
+        auxPlacementLabel: placement?.label || '',
         l2Count: plan.l2Items?.length ?? 0,
         l1Count: l1Block?.count ?? 0,
         l1Chars: l1Block?.chars ?? 0,
@@ -1804,7 +2008,7 @@ function recordHeatDiagnostics(plan, activatedFullEntries, l1Block, l0Block) {
         l0Preview: l0Block?.text || '',
         timestamp: new Date().toLocaleTimeString(),
         radarItems,
-        totalActivated: activatedFullEntries?.length ?? 0,
+        totalActivated: (activatedFullEntries || []).filter((e) => !isVirtualAuxEntry(e)).length,
     });
 }
 
@@ -2064,7 +2268,7 @@ function buildPopupHtml() {
       <div class="swi-brand">
         <span class="swi-brand-star">✦</span>
         <span class="swi-brand-title">智能世界书 · 景深热度</span>
-        <span class="swi-brand-ver">v3.0</span>
+        <span class="swi-brand-ver">v3.1</span>
       </div>
     </div>
 
@@ -2181,17 +2385,75 @@ function buildPopupHtml() {
           <label class="swi-num-tile">
             <span class="swi-num-tile__k">L1 / L0 注入位置</span>
             <select id="swi-aux-pos" class="text_pole">
-              <option value="after">提示词后（推荐）</option>
-              <option value="before">提示词前</option>
-              <option value="depth">指定聊天深度</option>
+              <option value="wi_after">角色定义后（角色条目后 · 推荐）</option>
+              <option value="after_entry">紧跟指定世界书条目后面（自定义锚点）</option>
+              <option value="wi_before">角色定义前（World Info Before）</option>
+              <option value="custom_wi">自定义世界书位置（位置/深度/角色/顺序）</option>
+              <option value="depth">指定聊天深度 @D（扩展注入）</option>
+              <option value="after">提示词后（扩展注入）</option>
+              <option value="before">提示词前（扩展注入）</option>
             </select>
             <span class="swi-num-tile__hint">L2 与常驻全段走条目原位置</span>
           </label>
         </div>
 
-        <div id="swi-aux-depth-wrap" class="swi-stack-field" style="display:none;">
-          <label for="swi-aux-depth">注入深度（0 = 最新消息后，默认 4）</label>
-          <input type="number" id="swi-aux-depth" class="text_pole" min="0" max="20" step="1" />
+        <div id="swi-aux-anchor-box" class="swi-subpanel" style="display:none;">
+          <div class="swi-stack-field">
+            <label for="swi-aux-anchor-select">从当前世界书选择锚点条目（放在该条目正后方）</label>
+            <select id="swi-aux-anchor-select" class="text_pole">
+              <option value="">-- 正在读取当前世界书条目… --</option>
+            </select>
+          </div>
+          <div class="swi-stack-field">
+            <label for="swi-aux-anchor-title">或手动填写锚点条目标题/关键词（跨卡通用）</label>
+            <input type="text" id="swi-aux-anchor-title" class="text_pole" placeholder="例如：角色条目名 / 世界观-地点 / 领居天团头" />
+          </div>
+          <div class="swi-row-desc">L1 摘要与 L0 名片会自动继承该条目的位置、深度与角色，紧贴在其正后方插入；切换到无该条目的卡时自动回退到「角色定义后」。</div>
+        </div>
+
+        <div id="swi-aux-custom-wi-box" class="swi-subpanel" style="display:none;">
+          <div class="swi-num-grid">
+            <label class="swi-num-tile">
+              <span class="swi-num-tile__k">世界书插入位置</span>
+              <select id="swi-aux-custom-wi-pos" class="text_pole">
+                <option value="1">角色定义后（After Char）</option>
+                <option value="0">角色定义前（Before Char）</option>
+                <option value="5">示例对话前（EM Top）</option>
+                <option value="6">示例对话后（EM Bottom）</option>
+                <option value="2">作者注释前（AN Top）</option>
+                <option value="3">作者注释后（AN Bottom）</option>
+                <option value="4">聊天深度 @D（At Depth）</option>
+              </select>
+            </label>
+            <label class="swi-num-tile">
+              <span class="swi-num-tile__k">插入顺序 (Order)</span>
+              <input type="number" id="swi-aux-order" class="text_pole" min="0" max="9999" step="1" />
+              <span class="swi-num-tile__hint">数字越大越靠后（默认 999）</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="swi-aux-order-only-wrap" class="swi-stack-field" style="display:none;">
+          <label for="swi-aux-order-simple">插入顺序 Order（数字越大越靠后，默认 999 排在同位置末尾）</label>
+          <input type="number" id="swi-aux-order-simple" class="text_pole" min="0" max="9999" step="1" />
+        </div>
+
+        <div id="swi-aux-depth-wrap" class="swi-subpanel" style="display:none;">
+          <div class="swi-num-grid">
+            <label class="swi-num-tile">
+              <span class="swi-num-tile__k">注入深度 (@D)</span>
+              <input type="number" id="swi-aux-depth" class="text_pole" min="0" max="20" step="1" />
+              <span class="swi-num-tile__hint">0 = 最新消息后，默认 4</span>
+            </label>
+            <label class="swi-num-tile">
+              <span class="swi-num-tile__k">消息角色 (Role)</span>
+              <select id="swi-aux-role" class="text_pole">
+                <option value="0">SYSTEM</option>
+                <option value="1">USER</option>
+                <option value="2">ASSISTANT</option>
+              </select>
+            </label>
+          </div>
         </div>
 
         <details class="swi-adv-details">
@@ -2773,10 +3035,25 @@ function syncPopupFromSettings() {
     setVal('#swi-l1-threshold', String(s.l1Threshold ?? 30));
     setVal('#swi-heat-decay', String(s.heatDecay ?? 0.65));
     setVal('#swi-context-depth', String(s.contextDepth ?? 4));
-    setVal('#swi-aux-pos', s.auxPosition || 'after');
+    const auxPos = s.auxPosition || 'wi_after';
+    setVal('#swi-aux-pos', auxPos);
+    setVal('#swi-aux-anchor-title', s.auxAnchorTitle || '');
+    setVal('#swi-aux-custom-wi-pos', String(s.auxCustomWiPos ?? WI_POS.after));
+    setVal('#swi-aux-order', String(s.auxOrder ?? 999));
+    setVal('#swi-aux-order-simple', String(s.auxOrder ?? 999));
     setVal('#swi-aux-depth', String(s.auxDepth ?? 4));
+    setVal('#swi-aux-role', String(s.auxRole ?? 0));
+
+    const anchorBox = root.querySelector('#swi-aux-anchor-box');
+    const customWiBox = root.querySelector('#swi-aux-custom-wi-box');
+    const orderOnlyWrap = root.querySelector('#swi-aux-order-only-wrap');
     const depthWrap = root.querySelector('#swi-aux-depth-wrap');
-    if (depthWrap) depthWrap.style.display = (s.auxPosition === 'depth') ? '' : 'none';
+    if (anchorBox) anchorBox.style.display = (auxPos === 'after_entry') ? '' : 'none';
+    if (customWiBox) customWiBox.style.display = (auxPos === 'custom_wi') ? '' : 'none';
+    if (orderOnlyWrap) orderOnlyWrap.style.display = (auxPos === 'wi_after' || auxPos === 'wi_before') ? '' : 'none';
+    const needsDepth = auxPos === 'depth' || (auxPos === 'custom_wi' && Number(s.auxCustomWiPos) === WI_POS.atDepth);
+    if (depthWrap) depthWrap.style.display = needsDepth ? '' : 'none';
+    if (auxPos === 'after_entry') populateAnchorEntryDropdown();
 
     setVal('#swi-l1-chars', String(s.l1BriefChars ?? 160));
     setVal('#swi-l0-chars', String(s.l0CardChars ?? 48));
@@ -2813,6 +3090,30 @@ function populateModelDropdown(models) {
     wrap.style.display = '';
 }
 
+async function populateAnchorEntryDropdown() {
+    if (!activePopupRoot) return;
+    const sel = activePopupRoot.querySelector('#swi-aux-anchor-select');
+    if (!sel) return;
+    try {
+        const s = getSettings();
+        const entries = (await getSortedEntries()).filter((e) => e && !e.disable && !isVirtualAuxEntry(e) && !isAcuPrefixEntry(e));
+        entries.sort((a, b) => (Number(a.position) - Number(b.position)) || ((Number(a.order) || 0) - (Number(b.order) || 0)));
+        const opts = ['<option value="">-- 从当前世界书选择锚点条目（或手动输入下方标题） --</option>'];
+        for (const e of entries) {
+            const key = getEntryKey(e);
+            const title = getEntryTitle(e);
+            const posText = WI_POS_LABELS[Number(e.position)] || `位置${e.position}`;
+            const ord = Number.isFinite(Number(e.order)) ? Number(e.order) : 100;
+            const depthTxt = Number(e.position) === WI_POS.atDepth ? ` @D${e.depth ?? 4}` : '';
+            const selected = (s.auxAnchorKey && s.auxAnchorKey === key) || (!s.auxAnchorKey && s.auxAnchorTitle && title === s.auxAnchorTitle);
+            opts.push(`<option value="${escapeHtml(key)}" data-title="${escapeHtml(title)}"${selected ? ' selected' : ''}>${escapeHtml(title)}（${escapeHtml(posText + depthTxt)} · 顺序 ${ord}）</option>`);
+        }
+        sel.innerHTML = opts.join('');
+    } catch {
+        sel.innerHTML = '<option value="">-- 读取世界书失败，可直接手动输入下方标题 --</option>';
+    }
+}
+
 function renderPopupDiagnostics() {
     if (!activePopupRoot) return;
     const box = activePopupRoot.querySelector('#swi-diagnostics-box');
@@ -2836,6 +3137,7 @@ function renderPopupDiagnostics() {
 
     const extras = [];
     if (d.active) extras.push(`常驻全段 ${d.pinnedCount ?? 0} · 数据库透传 ${d.acuCount ?? 0} · 动态池 ${d.dynamicCount ?? 0}`);
+    if (d.auxPlacementLabel) extras.push(`L1/L0 位置: ${d.auxPlacementLabel}`);
     if (d.dbState) extras.push(`库状态联动 ${d.dbState.length} 字`);
     if (d.graph) extras.push(`图谱 ${d.graph.edgeCount ?? 0} 边`);
 
@@ -3122,6 +3424,51 @@ function bindPopupEvents(root) {
         syncPopupFromSettings();
     });
 
+    root.querySelector('#swi-aux-anchor-select')?.addEventListener('change', (e) => {
+        const s = getSettings();
+        const opt = e.target.selectedOptions?.[0];
+        const key = String(e.target.value || '');
+        const title = String(opt?.dataset?.title || '');
+        s.auxAnchorKey = key;
+        if (title) {
+            s.auxAnchorTitle = title;
+            const inp = root.querySelector('#swi-aux-anchor-title');
+            if (inp) inp.value = title;
+        }
+        saveSettingsDebounced();
+    });
+
+    root.querySelector('#swi-aux-anchor-title')?.addEventListener('input', (e) => {
+        const s = getSettings();
+        s.auxAnchorTitle = String(e.target.value || '').trim();
+        s.auxAnchorKey = '';
+        saveSettingsDebounced();
+    });
+
+    root.querySelector('#swi-aux-custom-wi-pos')?.addEventListener('change', (e) => {
+        getSettings().auxCustomWiPos = Number(e.target.value);
+        saveSettingsDebounced();
+        syncPopupFromSettings();
+    });
+
+    root.querySelector('#swi-aux-role')?.addEventListener('change', (e) => {
+        getSettings().auxRole = Number(e.target.value);
+        saveSettingsDebounced();
+    });
+
+    const syncOrderVal = (rawVal) => {
+        const n = parseInt(rawVal, 10);
+        const safe = Number.isFinite(n) ? Math.max(0, Math.min(9999, n)) : 999;
+        getSettings().auxOrder = safe;
+        const a = root.querySelector('#swi-aux-order');
+        const b = root.querySelector('#swi-aux-order-simple');
+        if (a && document.activeElement !== a) a.value = String(safe);
+        if (b && document.activeElement !== b) b.value = String(safe);
+        saveSettingsDebounced();
+    };
+    root.querySelector('#swi-aux-order')?.addEventListener('input', (e) => syncOrderVal(e.target.value));
+    root.querySelector('#swi-aux-order-simple')?.addEventListener('input', (e) => syncOrderVal(e.target.value));
+
     const bindInput = (sel, key, transform = (v) => v, resync = false) => {
         root.querySelector(sel)?.addEventListener('input', (e) => {
             getSettings()[key] = transform(e.target.value);
@@ -3142,7 +3489,10 @@ function bindPopupEvents(root) {
         return Number.isFinite(n) ? Math.max(0.2, Math.min(0.92, n)) : 0.65;
     });
     bindInput('#swi-context-depth', 'contextDepth', (v) => Math.max(1, Math.min(12, parseInt(v, 10) || 4)));
-    bindInput('#swi-aux-depth', 'auxDepth', (v) => Math.max(0, Math.min(20, parseInt(v, 10) || 4)));
+    bindInput('#swi-aux-depth', 'auxDepth', (v) => {
+        const n = parseInt(v, 10);
+        return Number.isFinite(n) ? Math.max(0, Math.min(20, n)) : 4;
+    });
     bindInput('#swi-l1-chars', 'l1BriefChars', (v) => Math.max(80, Math.min(300, parseInt(v, 10) || 160)));
     bindInput('#swi-l0-chars', 'l0CardChars', (v) => Math.max(12, Math.min(160, parseInt(v, 10) || 48)));
     bindInput('#swi-l0-header', 'l0Header', (v) => String(v));

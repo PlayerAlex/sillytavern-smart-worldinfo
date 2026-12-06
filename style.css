@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Smart World Info v2.0 — Pure Monochrome OLED Styles
+   Smart World Info v3.0 — Continuous Heat × 3-Tier LOD (Monochrome OLED)
    Strictly scoped to #smart-wi-strip, #smart-wi-modal & its own Popup dialog
    ========================================================================== */
 
@@ -192,6 +192,16 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
   text-overflow: ellipsis;
 }
 
+#smart-wi-modal .swi-brand-ver {
+  font-size: 11px;
+  color: #8e8e98;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+
 /* 5-Column Equal Segmented Tab Bar */
 #smart-wi-modal .swi-segbar {
   display: grid;
@@ -356,6 +366,32 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
 #smart-wi-modal .swi-num-tile .text_pole {
   width: 100%;
   margin: 0;
+}
+
+/* Collapsible Advanced Details */
+#smart-wi-modal .swi-adv-details {
+  border-radius: 9px;
+  background: #1c1c20;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 8px 10px;
+}
+
+#smart-wi-modal .swi-adv-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: #a1a1aa;
+  user-select: none;
+}
+
+#smart-wi-modal .swi-adv-details[open] > summary {
+  color: #e4e4e7;
+  margin-bottom: 10px;
+}
+
+#smart-wi-modal .swi-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 /* Stacked Fields & Input Bars */
@@ -557,7 +593,7 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
   color: #8e8e98;
 }
 
-/* --- Diagnostics Dashboard --- */
+/* --- Diagnostics Heat Radar Dashboard --- */
 #smart-wi-modal .swi-diag-toolbar {
   display: flex;
   align-items: center;
@@ -634,7 +670,7 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  max-height: 260px;
+  max-height: 300px;
   overflow-y: auto;
 }
 
@@ -676,12 +712,55 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: #f2f2f5;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
-#smart-wi-modal .swi-diag-score {
-  margin-left: auto;
+#smart-wi-modal .swi-heat-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+#smart-wi-modal .swi-heat-bar {
+  width: 52px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+  overflow: hidden;
+}
+
+#smart-wi-modal .swi-heat-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #a1a1aa;
+}
+
+#smart-wi-modal .swi-heat-fill.is-l2 {
+  background: #ffffff;
+}
+
+#smart-wi-modal .swi-heat-fill.is-l1 {
+  background: #c4c4cc;
+}
+
+#smart-wi-modal .swi-heat-fill.is-l0 {
+  background: #666670;
+}
+
+#smart-wi-modal .swi-heat-deg {
   font-size: 11.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: #d4d4d8;
+  min-width: 30px;
+  text-align: right;
+}
+
+#smart-wi-modal .swi-diag-reason {
+  font-size: 11px;
   color: #8e8e98;
+  white-space: nowrap;
   flex-shrink: 0;
 }
 
@@ -721,6 +800,62 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
   padding: 6px 10px;
   box-sizing: border-box;
   margin: 0;
+}
+
+#smart-wi-modal .swi-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+#smart-wi-modal .swi-filter-pill {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: #202024;
+  color: #9898a2;
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+#smart-wi-modal .swi-filter-pill:hover {
+  color: #e4e4e7;
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+#smart-wi-modal .swi-filter-pill.is-active {
+  background: #f4f4f6;
+  border-color: #f4f4f6;
+  color: #141417;
+  font-weight: 600;
+}
+
+#smart-wi-modal .swi-pin-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #27272b;
+  color: #a1a1aa;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+#smart-wi-modal .swi-pin-btn:hover {
+  border-color: rgba(255, 255, 255, 0.30);
+  color: #ffffff;
+}
+
+#smart-wi-modal .swi-pin-btn.is-pinned {
+  background: #f4f4f6;
+  border-color: #f4f4f6;
+  color: #141417;
+  font-weight: 600;
 }
 
 #smart-wi-modal .swi-cards-list {

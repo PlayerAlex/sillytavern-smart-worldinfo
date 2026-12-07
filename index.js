@@ -179,6 +179,27 @@ let cardsSearchQuery = '';
 let cardsFilterMode = 'all'; // 'all' | 'pinned' | 'dynamic' | 'uncompiled'
 let promptsDirty = false;
 
+/** Live module-level compilation progress state (survives tab switches & modal close/reopen) */
+const compileState = {
+    running: false,
+    aborted: false,
+    controller: null,
+    total: 0,
+    processed: 0,
+    compiled: 0,
+    skipped: 0,
+    failed: 0,
+    batchIndex: 0,
+    batchTotal: 0,
+    currentTitles: [],
+    model: '',
+    startedAt: 0,
+    finishedAt: 0,
+    lastError: '',
+    logs: [],
+    visible: false,
+};
+
 // ============================================================================
 // Settings, Pins & Cross-Device Card Store
 // ============================================================================
@@ -627,20 +648,32 @@ async function fetchAvailableModels(s) {
     }
 }
 
-async function callSmallLLM(s, { messages, temperature = 0.1, maxTokens = 512, timeoutMs = 6500 }) {
+async function callSmallLLM(s, { messages, temperature = 0.1, maxTokens = 512, timeoutMs = 6500, signal = null }) {
     const cleanModel = String(s.model || '').trim();
     if (!cleanModel) return { ok: false, reason: '未配置小模型名称', rawReply: '' };
 
     const safeTemp = Math.max(0, Math.min(1.5, Number.isFinite(Number(temperature)) ? Number(temperature) : 0.1));
-    const safeMaxTokens = Math.max(64, Math.min(4096, Number(maxTokens) || 512));
-    const safeTimeout = Math.max(1500, Math.min(30_000, Number(timeoutMs) || 6500));
+    const safeMaxTokens = Math.max(64, Math.min(8192, Number(maxTokens) || 512));
+    const safeTimeout = Math.max(1500, Math.min(60_000, Number(timeoutMs) || 6500));
     const disableThinking = s.disableThinking !== false;
     const ml = cleanModel.toLowerCase();
     const wantsThinkingObj = disableThinking && (ml.includes('doubao') || ml.includes('deepseek') || ml.includes('seed') || ml.includes('glm') || ml.includes('qwen'));
-    const wantsReasoningNone = disableThinking && ml.includes('gemini');
+    const wantsReasoningMinimal = disableThinking && (ml.includes('gemini') || ml.includes('gpt-5') || /(?:^|\/)o[134](?:-|$)/.test(ml));
 
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), safeTimeout);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+        timedOut = true;
+        ctrl.abort();
+    }, safeTimeout);
+    const onExternalAbort = () => ctrl.abort();
+    if (signal) {
+        if (signal.aborted) {
+            clearTimeout(timer);
+            return { ok: false, aborted: true, reason: '已手动停止', rawReply: '' };
+        }
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
 
     try {
         if (s.useMainApi) {
@@ -662,8 +695,10 @@ async function callSmallLLM(s, { messages, temperature = 0.1, maxTokens = 512, t
             if (wantsThinkingObj) {
                 reqBody.custom_include_body = 'thinking:\n  type: disabled';
                 usedHint = true;
-            } else if (wantsReasoningNone) {
-                reqBody.reasoning_effort = 'none';
+            } else if (wantsReasoningMinimal) {
+                // Note: ST's custom source ignores top-level reasoning_effort and only merges custom_include_body!
+                reqBody.reasoning_effort = 'minimal';
+                reqBody.custom_include_body = 'reasoning_effort: minimal';
                 usedHint = true;
             }
 
@@ -693,7 +728,8 @@ async function callSmallLLM(s, { messages, temperature = 0.1, maxTokens = 512, t
             const choice = data?.choices?.[0];
             const rawReply = extractRawContentFromChoice(choice);
             const hasReasoningOnly = !rawReply && Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
-            return { ok: true, rawReply, hasReasoningOnly };
+            const finishReason = choice?.finish_reason || '';
+            return { ok: true, rawReply, hasReasoningOnly, finishReason };
         }
 
         const baseUrl = normalizeOpenAIBaseUrl(s.apiUrl);
@@ -713,8 +749,8 @@ async function callSmallLLM(s, { messages, temperature = 0.1, maxTokens = 512, t
         if (wantsThinkingObj) {
             reqBody.thinking = { type: 'disabled' };
             usedHint = true;
-        } else if (wantsReasoningNone) {
-            reqBody.reasoning_effort = 'none';
+        } else if (wantsReasoningMinimal) {
+            reqBody.reasoning_effort = 'minimal';
             usedHint = true;
         }
 
@@ -740,15 +776,22 @@ async function callSmallLLM(s, { messages, temperature = 0.1, maxTokens = 512, t
         const choice = data?.choices?.[0];
         const rawReply = extractRawContentFromChoice(choice);
         const hasReasoningOnly = !rawReply && Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
-        return { ok: true, rawReply, hasReasoningOnly };
+        const finishReason = choice?.finish_reason || '';
+        return { ok: true, rawReply, hasReasoningOnly, finishReason };
     } catch (err) {
+        if (signal?.aborted) {
+            return { ok: false, aborted: true, reason: '已手动停止', rawReply: '' };
+        }
         return {
             ok: false,
-            reason: err?.name === 'AbortError' ? '小模型超时，已自动回退纯本地热度' : String(err?.message || err),
+            reason: (err?.name === 'AbortError' || timedOut)
+                ? `请求超时 (${Math.round(safeTimeout / 1000)}s)`
+                : String(err?.message || err),
             rawReply: '',
         };
     } finally {
         clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onExternalAbort);
     }
 }
 
@@ -2021,11 +2064,35 @@ function recordDiagnosticsObject(diag) {
 // AI Lore Card Compiler (Clean 3-Tuple: category + L0 card + L1 brief)
 // ============================================================================
 
-async function compileEntriesToCards(entriesToCompile, { forceAll = false, onProgress = null } = {}) {
-    const s = getSettings();
-    if (!String(s.model || '').trim()) {
-        return { ok: false, error: '请先在「模型」页填写或拉取一个小模型名称。', compiled: 0, skipped: 0, failed: 0 };
+function pushCompileLog(text, level = 'info') {
+    compileState.logs.push({ ts: new Date().toLocaleTimeString(), text, level });
+    if (compileState.logs.length > 40) compileState.logs.shift();
+}
+
+function stopOngoingCompilation() {
+    if (!compileState.running) return;
+    compileState.aborted = true;
+    try { compileState.controller?.abort(); } catch { /* ignore */ }
+    pushCompileLog('⏹ 正在停止编译…', 'err');
+    renderCompileProgressUI();
+}
+
+async function compileEntriesToCards(entriesToCompile, { forceAll = false } = {}) {
+    if (compileState.running) {
+        return { ok: false, error: '当前已有编译任务在运行中，请等待完成或先点击停止。', compiled: 0, skipped: 0, failed: 0 };
     }
+
+    const s = getSettings();
+    const modelName = String(s.model || '').trim();
+    if (!modelName) {
+        compileState.visible = true;
+        compileState.running = false;
+        compileState.lastError = '请先在「模型」页填写或拉取一个小模型名称。';
+        compileState.logs = [{ ts: new Date().toLocaleTimeString(), text: '✗ 未配置小模型名称，请先前往「模型」页选择模型。', level: 'err' }];
+        renderCompileProgressUI();
+        return { ok: false, error: compileState.lastError, compiled: 0, skipped: 0, failed: 0 };
+    }
+
     const cards = getCardsStore();
     const todo = [];
     let skipped = 0;
@@ -2042,92 +2109,208 @@ async function compileEntriesToCards(entriesToCompile, { forceAll = false, onPro
     }
 
     if (todo.length === 0) {
+        compileState.visible = true;
+        compileState.running = false;
+        compileState.total = 0;
+        compileState.processed = 0;
+        compileState.compiled = 0;
+        compileState.skipped = skipped;
+        compileState.failed = 0;
+        compileState.lastError = '';
+        compileState.startedAt = Date.now();
+        compileState.finishedAt = Date.now();
+        compileState.logs = [{ ts: new Date().toLocaleTimeString(), text: `✓ 全部 ${skipped} 条均已有最新名片，无需重复编译（单条可点卡片右上角 🪄 强制重编）。`, level: 'ok' }];
+        renderCompileProgressUI();
         return { ok: true, compiled: 0, skipped, failed: 0 };
     }
 
-    const BATCH_SIZE = 8;
-    let compiled = 0;
-    let failed = 0;
-    let lastError = '';
+    const BATCH_SIZE = 4;
+    const batchTotal = Math.ceil(todo.length / BATCH_SIZE);
+    const ctrl = new AbortController();
+
+    Object.assign(compileState, {
+        running: true,
+        aborted: false,
+        controller: ctrl,
+        total: todo.length,
+        processed: 0,
+        compiled: 0,
+        skipped,
+        failed: 0,
+        batchIndex: 0,
+        batchTotal,
+        currentTitles: [],
+        model: modelName,
+        startedAt: Date.now(),
+        finishedAt: 0,
+        lastError: '',
+        logs: [],
+        visible: true,
+    });
+    pushCompileLog(`▶ 开始编译 ${todo.length} 条（跳过 ${skipped} 条）· 模型: ${modelName}`, 'info');
+    renderCompileProgressUI();
+    syncWorldInfoStrip();
 
     const compileSystem =
         '你是一个客观的「世界书景深档案压缩器」。请把每条设定提炼为两级景深名片，不做道德评判，严格只输出纯 JSON 数组，每个元素格式：{"idx":0,"category":"世界观|规则|地点|系统|人物|势力|物品|事件|设定","card":"35~50字 L0 远景一句话身份关系与核心印象","brief":"110~160字 L1 中景精华摘要（外貌/性格/关键背景/核心要点）"}。';
 
-    for (let offset = 0; offset < todo.length; offset += BATCH_SIZE) {
-        const batch = todo.slice(offset, offset + BATCH_SIZE);
-        onProgress?.(offset, todo.length);
+    let consecutiveFails = 0;
 
-        const batchText = batch.map((it, i) => {
-            const title = getEntryTitle(it.entry).slice(0, 50);
-            const keys = Array.isArray(it.entry.key) && it.entry.key.length ? ` | 关键词: ${it.entry.key.slice(0, 8).join(', ')}` : '';
-            const body = String(it.entry.content || '').replace(/\s+/g, ' ').slice(0, 1400);
-            return `[${i}] 标题: ${title}${keys}\n正文: ${body}`;
-        }).join('\n---\n');
+    try {
+        for (let offset = 0; offset < todo.length; offset += BATCH_SIZE) {
+            if (compileState.aborted || ctrl.signal.aborted) break;
 
-        const res = await callSmallLLM(s, {
-            messages: [
-                { role: 'system', content: compileSystem },
-                { role: 'user', content: `请为以下 ${batch.length} 条设定生成 JSON 数组（必须保留 idx 0..${batch.length - 1}）：\n\n${batchText}` },
-            ],
-            temperature: 0.15,
-            maxTokens: 2200,
-            timeoutMs: 25_000,
-        });
+            const batch = todo.slice(offset, offset + BATCH_SIZE);
+            const bIdx = Math.floor(offset / BATCH_SIZE) + 1;
+            const titles = batch.map((it) => getEntryTitle(it.entry).slice(0, 16));
+            compileState.batchIndex = bIdx;
+            compileState.currentTitles = titles;
+            pushCompileLog(`⏳ 第 ${bIdx}/${batchTotal} 批：${titles.join('、')}…`, 'info');
+            renderCompileProgressUI();
+            syncWorldInfoStrip();
 
-        if (!res.ok) {
-            failed += batch.length;
-            lastError = res.reason || '请求失败';
-            continue;
-        }
+            const batchText = batch.map((it, i) => {
+                const title = getEntryTitle(it.entry).slice(0, 50);
+                const keys = Array.isArray(it.entry.key) && it.entry.key.length ? ` | 关键词: ${it.entry.key.slice(0, 8).join(', ')}` : '';
+                const body = String(it.entry.content || '').replace(/\s+/g, ' ').slice(0, 1400);
+                return `[${i}] 标题: ${title}${keys}\n正文: ${body}`;
+            }).join('\n---\n');
 
-        const cleaned = stripReasoningAndFences(res.rawReply);
-        let arr = null;
-        try {
-            const parsed = JSON.parse(cleaned);
-            arr = Array.isArray(parsed) ? parsed : (parsed?.items || parsed?.cards || parsed?.data || null);
-        } catch {
-            const m = cleaned.match(/\[[\s\S]*\]/);
-            if (m) {
-                try { arr = JSON.parse(m[0]); } catch { arr = null; }
+            const tBatch = performance.now();
+            const res = await callSmallLLM(s, {
+                messages: [
+                    { role: 'system', content: compileSystem },
+                    { role: 'user', content: `请为以下 ${batch.length} 条设定生成 JSON 数组（必须保留 idx 0..${batch.length - 1}）：\n\n${batchText}` },
+                ],
+                temperature: 0.15,
+                maxTokens: 4096,
+                timeoutMs: 45_000,
+                signal: ctrl.signal,
+            });
+            const sec = ((performance.now() - tBatch) / 1000).toFixed(1);
+
+            if (res.aborted || compileState.aborted) {
+                pushCompileLog('⏹ 编译已被手动停止。', 'err');
+                break;
             }
-        }
 
-        if (!Array.isArray(arr)) {
-            failed += batch.length;
-            lastError = '小模型返回非 JSON 数组';
-            continue;
-        }
+            if (!res.ok) {
+                compileState.failed += batch.length;
+                compileState.processed += batch.length;
+                compileState.lastError = res.reason || '请求失败';
+                consecutiveFails++;
+                pushCompileLog(`✗ 第 ${bIdx}/${batchTotal} 批失败 (${sec}s)：${compileState.lastError}`, 'err');
+                renderCompileProgressUI();
+                if (consecutiveFails >= 2 && compileState.compiled === 0) {
+                    pushCompileLog('⚠ 连续 2 批均失败，已自动中止，请检查「模型」页配置或切换更快的小模型。', 'err');
+                    break;
+                }
+                continue;
+            }
 
-        const now = Date.now();
-        let batchOk = 0;
-        for (const obj of arr) {
-            const idx = Number(obj?.idx);
-            if (!Number.isInteger(idx) || idx < 0 || idx >= batch.length) continue;
-            const src = batch[idx];
-            const card = String(obj.card || '').trim().slice(0, 120);
-            const brief = String(obj.brief || '').trim().slice(0, 320);
-            const category = String(obj.category || '设定').trim().slice(0, 12);
-            if (!card) continue;
-            cards[src.entryKey] = {
-                hash: src.hash,
-                category,
-                card,
-                brief: brief || card,
-                source: 'ai',
-                updatedAt: now,
-            };
-            compiled++;
-            batchOk++;
+            if (res.hasReasoningOnly) {
+                compileState.failed += batch.length;
+                compileState.processed += batch.length;
+                compileState.lastError = '小模型深度思考耗尽了 Token（返回正文为空，建议开启「关闭深度思考」或换非深度思考模型）';
+                consecutiveFails++;
+                pushCompileLog(`✗ 第 ${bIdx}/${batchTotal} 批失败 (${sec}s)：${compileState.lastError}`, 'err');
+                renderCompileProgressUI();
+                if (consecutiveFails >= 2 && compileState.compiled === 0) {
+                    pushCompileLog('⚠ 连续 2 批均因思考链耗尽失败，已自动中止。', 'err');
+                    break;
+                }
+                continue;
+            }
+
+            const cleaned = stripReasoningAndFences(res.rawReply);
+            let arr = null;
+            try {
+                const parsed = JSON.parse(cleaned);
+                arr = Array.isArray(parsed) ? parsed : (parsed?.items || parsed?.cards || parsed?.data || null);
+            } catch {
+                const m = cleaned.match(/\[[\s\S]*\]/);
+                if (m) {
+                    try { arr = JSON.parse(m[0]); } catch { arr = null; }
+                }
+            }
+
+            if (!Array.isArray(arr)) {
+                compileState.failed += batch.length;
+                compileState.processed += batch.length;
+                compileState.lastError = !cleaned
+                    ? '小模型返回空内容'
+                    : (res.finishReason === 'length'
+                        ? '小模型输出被截断导致 JSON 不完整'
+                        : `小模型返回非 JSON 数组：${cleaned.slice(0, 60)}`);
+                consecutiveFails++;
+                pushCompileLog(`✗ 第 ${bIdx}/${batchTotal} 批解析失败 (${sec}s)：${compileState.lastError}`, 'err');
+                renderCompileProgressUI();
+                if (consecutiveFails >= 2 && compileState.compiled === 0) {
+                    pushCompileLog('⚠ 连续 2 批解析失败，已自动中止。', 'err');
+                    break;
+                }
+                continue;
+            }
+
+            const now = Date.now();
+            let batchOk = 0;
+            for (const obj of arr) {
+                const idx = Number(obj?.idx);
+                if (!Number.isInteger(idx) || idx < 0 || idx >= batch.length) continue;
+                const src = batch[idx];
+                const card = String(obj.card || '').trim().slice(0, 120);
+                const brief = String(obj.brief || '').trim().slice(0, 320);
+                const category = String(obj.category || '设定').trim().slice(0, 12);
+                if (!card) continue;
+                cards[src.entryKey] = {
+                    hash: src.hash,
+                    category,
+                    card,
+                    brief: brief || card,
+                    source: 'ai',
+                    updatedAt: now,
+                };
+                compileState.compiled++;
+                batchOk++;
+            }
+            const batchMiss = Math.max(0, batch.length - batchOk);
+            compileState.failed += batchMiss;
+            compileState.processed += batch.length;
+            consecutiveFails = batchOk > 0 ? 0 : consecutiveFails + 1;
+            pushCompileLog(`✓ 第 ${bIdx}/${batchTotal} 批完成 (${sec}s)：成功 ${batchOk}/${batch.length} 条`, batchOk > 0 ? 'ok' : 'err');
+            saveSettingsDebounced();
+            renderCompileProgressUI();
+            if (activeTab === 'cards') renderCardsTab();
         }
-        failed += Math.max(0, batch.length - batchOk);
-        saveSettingsDebounced();
+    } finally {
+        compileState.running = false;
+        compileState.controller = null;
+        compileState.currentTitles = [];
+        compileState.finishedAt = Date.now();
+        if (compileState.compiled > 0) {
+            aiHeatCache.clear();
+            try { await saveSettings(); } catch { /* ignore */ }
+        }
+        const totalSec = ((compileState.finishedAt - compileState.startedAt) / 1000).toFixed(1);
+        pushCompileLog(
+            compileState.aborted
+                ? `⏹ 已停止：已保存 ${compileState.compiled} 条 · 失败 ${compileState.failed} 条 (${totalSec}s)`
+                : `🏁 结束：成功 ${compileState.compiled} 条 · 跳过 ${compileState.skipped} 条 · 失败 ${compileState.failed} 条 (${totalSec}s)`,
+            compileState.failed > 0 && compileState.compiled === 0 ? 'err' : 'ok',
+        );
+        renderCompileProgressUI();
+        syncWorldInfoStrip();
+        if (activeTab === 'cards') renderCardsTab();
     }
 
-    if (compiled > 0) {
-        aiHeatCache.clear();
-        await saveSettings();
-    }
-    return { ok: compiled > 0 || failed === 0, compiled, skipped, failed, error: failed > 0 ? lastError : '' };
+    return {
+        ok: compileState.compiled > 0 || (compileState.failed === 0 && !compileState.aborted),
+        aborted: compileState.aborted,
+        compiled: compileState.compiled,
+        skipped: compileState.skipped,
+        failed: compileState.failed,
+        error: compileState.failed > 0 ? compileState.lastError : '',
+    };
 }
 
 // ============================================================================
@@ -2252,8 +2435,13 @@ function syncWorldInfoStrip() {
         const eff = resolveEffectiveMode();
         chk.checked = eff.active;
         if (badge) {
-            badge.textContent = eff.isOverride ? `卡·${MODE_SHORT[eff.mode] || eff.mode}` : (MODE_SHORT[eff.mode] || eff.mode);
-            badge.classList.toggle('is-on', eff.active);
+            if (compileState.running) {
+                badge.textContent = `编译 ${compileState.processed}/${compileState.total}`;
+                badge.classList.add('is-on');
+            } else {
+                badge.textContent = eff.isOverride ? `卡·${MODE_SHORT[eff.mode] || eff.mode}` : (MODE_SHORT[eff.mode] || eff.mode);
+                badge.classList.toggle('is-on', eff.active);
+            }
         }
     } catch { /* ignore */ }
 }
@@ -2268,7 +2456,7 @@ function buildPopupHtml() {
       <div class="swi-brand">
         <span class="swi-brand-star">✦</span>
         <span class="swi-brand-title">智能世界书 · 景深热度</span>
-        <span class="swi-brand-ver">v3.1</span>
+        <span class="swi-brand-ver">v3.2</span>
       </div>
     </div>
 
@@ -2500,8 +2688,12 @@ function buildPopupHtml() {
         <div id="swi-cards-summary" class="swi-row-desc">正在读取当前世界书条目…</div>
         <div class="swi-cards-toolbar">
           <div id="swi-compile-cards-btn" class="menu_button menu_button_icon swi-btn-primary">
-            <i class="fa-solid fa-wand-magic-sparkles"></i>
-            <span>预编译未编译条目</span>
+            <i id="swi-compile-cards-icon" class="fa-solid fa-wand-magic-sparkles"></i>
+            <span id="swi-compile-cards-label">预编译未编译条目</span>
+          </div>
+          <div id="swi-stop-compile-btn" class="menu_button menu_button_icon swi-fit-btn" style="display:none;" title="立即停止当前编译">
+            <i class="fa-solid fa-stop"></i>
+            <span>停止</span>
           </div>
           <div id="swi-export-cards-btn" class="menu_button menu_button_icon swi-fit-btn" title="导出名片与钉选 JSON">
             <i class="fa-solid fa-file-export"></i>
@@ -2516,6 +2708,7 @@ function buildPopupHtml() {
           </div>
           <input type="file" id="swi-import-cards-file" accept=".json,application/json" style="display:none;" />
         </div>
+        <div id="swi-compile-panel" class="swi-compile-panel" style="display:none;"></div>
         <input type="text" id="swi-cards-search" class="text_pole swi-cards-search" placeholder="搜索条目标题、分类、L0 名片或 L1 摘要…" />
         <div id="swi-cards-filters" class="swi-filter-bar">
           <button type="button" class="swi-filter-pill is-active" data-filter="all">全部</button>
@@ -2672,8 +2865,91 @@ const CARD_SOURCE_BADGE = {
     raw: { text: '待编译', cls: 'swi-tag-muted' },
 };
 
+function renderCompileProgressUI() {
+    if (!activePopupRoot) return;
+    const panel = activePopupRoot.querySelector('#swi-compile-panel');
+    const btn = activePopupRoot.querySelector('#swi-compile-cards-btn');
+    const icon = activePopupRoot.querySelector('#swi-compile-cards-icon');
+    const label = activePopupRoot.querySelector('#swi-compile-cards-label');
+    const stopBtn = activePopupRoot.querySelector('#swi-stop-compile-btn');
+
+    if (btn) btn.classList.toggle('disabled', compileState.running);
+    if (stopBtn) stopBtn.style.display = compileState.running ? '' : 'none';
+    if (icon) {
+        icon.className = compileState.running
+            ? 'fa-solid fa-spinner fa-spin'
+            : 'fa-solid fa-wand-magic-sparkles';
+    }
+    if (label) {
+        label.textContent = compileState.running
+            ? `编译中 (${compileState.processed}/${compileState.total})…`
+            : '预编译未编译条目';
+    }
+
+    if (!panel) return;
+    if (!compileState.visible) {
+        panel.style.display = 'none';
+        return;
+    }
+
+    panel.style.display = '';
+    const hasErr = !compileState.running && compileState.failed > 0 && compileState.compiled === 0;
+    panel.classList.toggle('is-err', hasErr || Boolean(compileState.lastError && !compileState.running && compileState.total === 0));
+
+    const pct = compileState.total > 0
+        ? Math.min(100, Math.round((compileState.processed / compileState.total) * 100))
+        : (compileState.running ? 10 : 100);
+
+    const titleHtml = compileState.running
+        ? `<i class="fa-solid fa-spinner fa-spin"></i><span>正在编译名片 · 第 ${compileState.batchIndex}/${Math.max(1, compileState.batchTotal)} 批 (${pct}%)</span>`
+        : (hasErr || (compileState.lastError && compileState.total === 0))
+            ? `<i class="fa-solid fa-triangle-exclamation"></i><span>编译失败</span>`
+            : compileState.aborted
+                ? `<i class="fa-solid fa-circle-stop"></i><span>编译已停止</span>`
+                : `<i class="fa-solid fa-circle-check"></i><span>编译完成</span>`;
+
+    const statsText = compileState.total > 0
+        ? `成功 ${compileState.compiled} · 失败 ${compileState.failed}${compileState.skipped ? ` · 跳过 ${compileState.skipped}` : ''}`
+        : (compileState.skipped ? `已跳过 ${compileState.skipped} 条` : '');
+
+    const nowHtml = compileState.running && compileState.currentTitles.length
+        ? `<div class="swi-compile-now">当前批次：${escapeHtml(compileState.currentTitles.join('、'))}（模型：${escapeHtml(compileState.model)}）</div>`
+        : (compileState.lastError && !compileState.running
+            ? `<div class="swi-compile-now" style="color:#fde68a;">最近错误：${escapeHtml(compileState.lastError)}</div>`
+            : '');
+
+    const logsHtml = compileState.logs.length
+        ? `<div class="swi-compile-log">${compileState.logs.map((l) => `<div class="swi-compile-log-line is-${l.level}">[${escapeHtml(l.ts)}] ${escapeHtml(l.text)}</div>`).join('')}</div>`
+        : '';
+
+    const closeBtnHtml = !compileState.running
+        ? `<div class="menu_button menu_button_icon swi-seg-act swi-compile-dismiss" title="关闭编译进度面板"><i class="fa-solid fa-xmark"></i></div>`
+        : '';
+
+    panel.innerHTML = `
+        <div class="swi-compile-head">
+            <div class="swi-compile-title">${titleHtml}</div>
+            <div style="display:inline-flex;align-items:center;gap:8px;">
+                <span class="swi-compile-stats">${escapeHtml(statsText)}</span>
+                ${closeBtnHtml}
+            </div>
+        </div>
+        ${compileState.total > 0 ? `<div class="swi-prog-bar"><div class="swi-prog-fill" style="width:${Math.max(compileState.running ? 4 : 0, pct)}%"></div></div>` : ''}
+        ${nowHtml}
+        ${logsHtml}
+    `;
+
+    const logEl = panel.querySelector('.swi-compile-log');
+    if (logEl) logEl.scrollTop = logEl.scrollHeight;
+    panel.querySelector('.swi-compile-dismiss')?.addEventListener('click', () => {
+        compileState.visible = false;
+        renderCompileProgressUI();
+    });
+}
+
 async function renderCardsTab() {
     if (!activePopupRoot) return;
+    renderCompileProgressUI();
     const summaryEl = activePopupRoot.querySelector('#swi-cards-summary');
     const listEl = activePopupRoot.querySelector('#swi-cards-list');
     if (!listEl) return;
@@ -2777,17 +3053,22 @@ async function renderCardsTab() {
             recompileBtn.title = '用小模型重新编译该条目的分类与两级名片';
             recompileBtn.innerHTML = '<i class="fa-solid fa-wand-magic-sparkles"></i>';
             recompileBtn.addEventListener('click', async () => {
+                if (compileState.running) {
+                    notifyToast('info', '当前正在批量编译中，请等待完成或先点击停止。');
+                    return;
+                }
                 recompileBtn.classList.add('disabled');
+                recompileBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
                 try {
                     const res = await compileEntriesToCards([entry], { forceAll: true });
                     if (res.ok && res.compiled > 0) {
                         notifyToast('success', `已重新编译「${title}」`);
-                        renderCardsTab();
-                    } else {
+                    } else if (!res.aborted) {
                         notifyToast('warning', `编译失败：${res.error || '请检查模型配置'}`);
                     }
                 } finally {
                     recompileBtn.classList.remove('disabled');
+                    recompileBtn.innerHTML = '<i class="fa-solid fa-wand-magic-sparkles"></i>';
                 }
             });
 
@@ -3254,27 +3535,21 @@ function bindPopupEvents(root) {
         });
     });
 
+    root.querySelector('#swi-stop-compile-btn')?.addEventListener('click', () => {
+        stopOngoingCompilation();
+    });
+
     root.querySelector('#swi-compile-cards-btn')?.addEventListener('click', async () => {
-        const btn = root.querySelector('#swi-compile-cards-btn');
-        const summaryEl = root.querySelector('#swi-cards-summary');
-        if (btn) btn.classList.add('disabled');
-        try {
-            const entries = await getSortedEntries();
-            const target = entries.filter((e) => !e.disable && !isAcuPrefixEntry(e));
-            const res = await compileEntriesToCards(target, {
-                forceAll: false,
-                onProgress: (done, total) => {
-                    if (summaryEl) summaryEl.textContent = `正在分批预编译条目分类与两级名片 (${done}/${total})…`;
-                },
-            });
-            if (res.ok) {
-                notifyToast('success', `编译完成：新编译 ${res.compiled} 条，跳过已缓存 ${res.skipped} 条`);
-            } else {
-                notifyToast('warning', `编译异常：${res.error || '请检查模型配置'}（成功 ${res.compiled} 条）`);
-            }
-        } finally {
-            if (btn) btn.classList.remove('disabled');
-            renderCardsTab();
+        if (compileState.running) return;
+        const entries = await getSortedEntries();
+        const target = entries.filter((e) => !e.disable && !isVirtualAuxEntry(e) && !isAcuPrefixEntry(e));
+        const res = await compileEntriesToCards(target, { forceAll: false });
+        if (res.aborted) {
+            notifyToast('info', `已停止编译：已保存 ${res.compiled} 条`);
+        } else if (res.ok) {
+            notifyToast('success', `编译完成：新编译 ${res.compiled} 条，跳过已缓存 ${res.skipped} 条`);
+        } else {
+            notifyToast('warning', `编译异常：${res.error || '请检查模型配置'}（成功 ${res.compiled} 条）`);
         }
     });
 

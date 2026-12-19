@@ -1,21 +1,38 @@
 // The same production interceptor, event and test action run against a small ST host.
 import vm from 'node:vm';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import * as engine from '../recall.js';
+import * as initialization from '../initialization.js';
 
 const source = await readFile(new URL('../index.js', import.meta.url), 'utf8');
 export async function makeHost(options = {}, dom = null) {
-    const host = { entries: [], chat: [], chatId: 'test', char: 'tester', requests: 0, saves: 0, searches: 0 };
+    const host = { entries: [], chat: [], chatId: 'test', char: 'tester', user: '林夏', requests: 0, saves: 0, searches: 0 };
     const events = {};
-    const event_types = { WORLDINFO_SCAN_DONE: 'scan', CHAT_CHANGED: 'chat', APP_READY: 'ready' };
+    const event_types = { WORLDINFO_SCAN_DONE: 'scan', CHAT_CHANGED: 'chat', APP_READY: 'ready',
+        CHAT_CREATED: 'created', GROUP_CHAT_CREATED: 'groupCreated', WORLDINFO_UPDATED: 'edited', CHARACTER_EDITED: 'cardEdited' };
+    host.emit = name => events[name]?.();
+    host.calls = [];
+    host.storage = new Map();
     const extension_settings = { smartWorldInfo: { enabled: true, mode: 'hybrid', ...options } };
     const imports = {
         '/script.js': {
             event_types, eventSource: { on: (name, callback) => events[name] = callback },
+            getMaxPromptTokens: () => host.promptLimit ?? (host.maxContext || 8192) - 840,
+            getMaxResponseTokens: () => host.responseLimit || 1024,
             saveSettingsDebounced() { host.saves++; }, getCurrentChatId: () => host.chatId, this_chid: 0,
-            substituteParams: key => key.replaceAll('{{char}}', host.char),
+            substituteParams: key => key.replaceAll('{{char}}', host.char).replaceAll('{{user}}', host.user),
         },
-        '/scripts/extensions.js': { extension_settings, getContext: () => ({ chat: host.chat }) },
+        '/scripts/extensions.js': { extension_settings, getContext: () => ({
+            chat: host.chat, name1: host.user, name2: host.char, groupId: host.groupId,
+            characterId: 0, characters: [host.card], maxContext: host.maxContext,
+            getWorldInfoNames: () => host.worlds ?? [...new Set(host.entries.map(e => e.world))],
+            accountStorage: {
+                getItem: key => host.storage.get(key) ?? null, setItem: (key, value) => host.storage.set(key, value),
+                removeItem: key => host.storage.delete(key),
+            },
+            generateRaw: params => { host.calls.push(params); return host.answer(params); },
+        }) },
         '/scripts/world-info.js': {
             getSortedEntries: async () => host.entries,
             parseRegexFromString: key => {
@@ -27,9 +44,11 @@ export async function makeHost(options = {}, dom = null) {
         },
         '/scripts/constants.js': { GENERATION_TYPE_TRIGGERS: ['normal', 'continue', 'swipe', 'quiet', 'regenerate'] },
         '/scripts/tags.js': { getTagKeyForEntity: () => null },
-        '/scripts/utils.js': { escapeHtml: x => x.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'), getCharaFilename: () => host.char },
+        '/scripts/utils.js': { escapeHtml: x => x.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'), getCharaFilename: () => host.char,
+            getStringHash: s => createHash('sha256').update(s).digest('hex') },
         '/scripts/popup.js': { Popup: class { constructor(root) { this.root = root; } show() { dom.body.append(this.root); } }, POPUP_TYPE: {} },
         './recall.js': { ...engine, recall(...args) { host.searches++; return engine.recall(...args); } },
+        './initialization.js': initialization,
     };
     const context = vm.createContext({
         jQuery: callback => callback(), document: dom || { getElementById: () => null }, Map, Set, performance,

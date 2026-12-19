@@ -16,10 +16,49 @@ const FILLER = /^(?:嗯|好[的吧啊]?|哦|是[啊的]?|行|知道了|继续|�
 
 // Strip hidden material before all lookups, including regexes and secondary keys.
 // Keep the original punctuation for user-defined regular expressions.
-export function visibleText(text) {
+function stripHidden(text) {
     return String(text ?? '')
-        .replace(/<!--[\s\S]*?(?:-->|$)|<(think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ')
-        .replace(/<[^<>\n]{1,100}>|\{\{[^{}\n]+\}\}/g, ' ').replace(/^@@[^\n]*/gm, ' ').trim();
+        .replace(/<!--[\s\S]*?(?:-->|$)|<(think|thinking|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ');
+}
+
+export function visibleText(text) {
+    return stripHidden(text).replace(/<[^<>\n]{1,100}>|\{\{[^{}\n]+\}\}/g, ' ').replace(/^@@[^\n]*/gm, ' ').trim();
+}
+
+// Only clean lookup copies. Native activation still sees the original codes.
+function withoutControls(text) {
+    return String(text ?? '').replace(/<(recall|match|记忆回溯|已发生的事件概览)(?=[\s>])[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ');
+}
+
+export function settingText(text) {
+    return visibleText(withoutControls(text).replace(/(?<![\p{L}\p{N}_])AM\d{4,}(?![\p{L}\p{N}_])/giu, ' '));
+}
+
+// Keep the same evidence boundary for local relations and optional extraction.
+// Suppress entire nested blocks before splitting sentences. Leave identity
+// placeholders intact so local evidence can still quote the original wording.
+export function profileText(source) {
+    const text = source.replace(/<!--[\s\S]*?(?:-->|$)/g, ' ');
+    const controls = /\{\{\s*(?:user|char)\s*\}\}|\{\{|\}\}|<(\/?)(think|thinking|reasoning|hidden|private|script|recall|match|记忆回溯|已发生的事件概览)(?=[\s>])[^>]*>/gi;
+    const stack = [];
+    let visible = '', start = 0;
+    for (const match of text.matchAll(controls)) {
+        const token = match[0];
+        if (token.startsWith('{{') && token.length > 2) continue;
+        const kind = match[2]?.toLowerCase() || 'macro';
+        if (token === '}}' || match[1]) {
+            if (stack.at(-1) === kind) {
+                stack.pop();
+                if (!stack.length) start = match.index + token.length;
+            }
+        } else {
+            if (!stack.length) visible += text.slice(start, match.index) + ' ';
+            stack.push(kind);
+        }
+    }
+    if (!stack.length) visible += text.slice(start);
+    return visible.replace(/^[ \t>*#•-]*(?:@@|\/\/|(?:备注|编者注|编辑备注|作者注|注释|notes?|comment)\s*[:：])[^\n]*/gim, ' ')
+        .replace(/[“「『"][^”」』"]*(?:[”」』"]|$)/g, ' ');
 }
 
 const RUNS = /[\u3400-\u9fff]{2,}|[a-z0-9][a-z0-9_-]+/gi;
@@ -161,6 +200,7 @@ export function buildRecallIndex(documents, parseRegex = () => null) {
         }
         const title = doc.title?.normalize('NFKC').trim() || '';
         return { key: doc.key, world: doc.world, sensitive: doc.sensitive, names: [...names.values()].join(' '), title,
+            source: doc.content, suggestions: doc.suggestions, plainTitle: (doc.comment ?? title).trim() === title, literalTitle: doc.keys.includes(title),
             // Stripping a category or a private note is useful for search,
             // but must never turn that comment into a name in the prompt.
             label: /^[\u3400-\u9fff]{2,5}$/.test(title) && doc.keys.includes(title)
@@ -168,7 +208,9 @@ export function buildRecallIndex(documents, parseRegex = () => null) {
             description: visibleText(doc.description).normalize('NFKC'), body: visibleText(doc.content).normalize('NFKC') };
     });
     for (const bucket of buckets.values()) bucket.sort((a, b) => b.name.length - a.name.length);
-    return { rows, buckets, patterns, postings: null };
+    const suggestedRoles = new Set();
+    for (const row of rows) for (const hint of row.suggestions || []) suggestedRoles.add(hint.role);
+    return { rows, buckets, patterns, suggestedRoles: [...suggestedRoles], postings: null };
 }
 
 // Preserve offsets. A name alone cannot serve as body evidence, but it may
@@ -391,11 +433,26 @@ function lexicalHits(index, text, { rest, names }, eligible) {
 // cannot enter the result just because there are still free slots.
 const PRIORITY = { title: 7, regex: 6, keyword: 5, resolved: 4, phrase: 3, clues: 2, follow: 1, shared: 0, ambiguous: 0, partial: 0, weak: 0 };
 
-function matchMessage(index, visible, eligible) {
+function matchMessage(index, visible, eligible, cues = []) {
     const text = visible.normalize('NFKC');
     const hits = new Map();
     const record = (i, reason, words, score = 0) => {
         const prev = hits.get(i);
+        // A possessive is not an independent keyword or quote. Reject just
+        // this piece of evidence so a second, specific match can still win.
+        const independent = reason === 'phrase' && cues.some(c => c.owner && words[0] === `${c.owner}的${c.word}`
+            && !index.relations.byOwner.get(c.owner)?.has(c.role) && startsNamedPassage(index.rows[i].body, words[0]));
+        // Even a wholly unfamiliar role may appear in an inverse assertion.
+        // The speaker asking for "my X" cannot be identified by a different
+        // speaker's "my X is ..." merely because those words are unique.
+        const inversePhrase = reason === 'phrase' && /^我?的[\u3400-\u9fff]{2,12}$/.test(words[0])
+            && new RegExp(`(?:我的${words[0].replace(/^我?的/, '')}(?:就是|是|:)|是我(?:唯一)?${words[0].replace(/^我/, '')})`).test(index.rows[i].body);
+        const possessive = cues.length && (roleOnly(reason === 'regex' ? words[1] : words[0], cues)
+            || (['phrase', 'clues', 'resolved'].includes(reason) && cues.some(c => words.every(w => c.quote.includes(w.replace(/是$/, ''))))));
+        if (inversePhrase || (!independent && possessive)) {
+            if (!prev) hits.set(i, { reason: 'otherFamily', words, score: 0, priority: 0, depth: 0 });
+            return;
+        }
         if (!prev || PRIORITY[reason] > prev.priority || (reason === 'shared' && prev.reason === 'weak')) {
             hits.set(i, { reason, words, score, priority: PRIORITY[reason], depth: 0 });
         }
@@ -409,6 +466,10 @@ function matchMessage(index, visible, eligible) {
         if (match) record(i, 'regex', [regex.toString(), match[0].slice(0, 48)].filter(Boolean));
     }
     if (FILLER.test(text)) return hits;
+    // An isolated “我的妈妈呢？” has no independent body clue. Title,
+    // keyword and regex checks still run, but the postings can stay lazy.
+    if (cues.length === 1 && cues[0].owner && /^[我你]/.test(cues[0].quote)
+        && text.startsWith(cues[0].quote) && /^[呢吗]?[?。!]?$/.test(text.slice(cues[0].quote.length))) return hits;
     const evidence = lexicalHits(index, text, query, eligible);
     const shared = new Map();
     for (const [i, hit] of hits) {
@@ -701,10 +762,444 @@ function matchScene(index, messages, eligible, hits) {
     }
 }
 
-// References may use two previous turns. Arrivals use at most one.
-export function recall(index, newestFirst, eligible) {
+// These are relationship terms, never extra keywords on every character.
+const RELATIONS = {
+    母亲: '妈妈 老妈 娘亲 阿娘 母后 母妃 母上大人 母上 额娘 妈 娘 mother mom mum mommy',
+    父亲: '爸爸 老爸 爹爹 阿爹 父皇 父王 父君 父上大人 父上 阿玛 爹 爸 father dad daddy', 家长: '父母 双亲 爸妈 爹娘 parents parent',
+    生母: '亲生母亲 亲妈', 生父: '亲生父亲 亲爸', 继母: '后妈', 继父: '后爸', 养母: '', 养父: '',
+    女儿: '闺女 daughter', 儿子: 'son', 孩子: '子女 小孩 child',
+    姐姐: '老姐 阿姐 长姐 姐 皇姐', 哥哥: '老哥 阿兄 兄长 哥 皇兄', 妹妹: '老妹 小妹', 弟弟: '老弟 小弟',
+    祖母: '奶奶 祖母大人 皇祖母', 祖父: '爷爷 皇祖父', 外祖母: '外婆 姥姥', 外祖父: '外公 姥爷',
+    祖父母: '', 外祖父母: '', 孙女: '', 孙子: '', 外孙女: '', 外孙: '外孙子',
+    姑姑: '姑妈 姑母', 叔叔: '叔父 小叔', 伯父: '大伯 伯伯', 舅舅: '舅父', 姨妈: '姨母 阿姨 小姨',
+    侄子: '侄儿', 侄女: '', 外甥: '', 外甥女: '', 表姐: '', 表哥: '', 表妹: '', 表弟: '', 堂姐: '', 堂哥: '', 堂妹: '', 堂弟: '',
+    岳父: '岳丈', 岳母: '', 公公: '', 婆婆: '', 嫂子: '嫂嫂', 姐夫: '', 妹夫: '', 弟媳: '', 姑父: '', 舅妈: '', 姨父: '',
+    妻子: '老婆 夫人 娘子 wife', 丈夫: '老公 夫君 husband', 老师: '恩师', 学生: '', 师父: '师尊 师傅', 徒弟: '弟子 徒儿',
+    爱人: '恋人 伴侣 情侣 lover partner', 男友: '男朋友 boyfriend', 女友: '女朋友 girlfriend',
+    道侣: '', 婚约对象: '', 未婚妻: 'fiancée', 未婚夫: 'fiancé',
+    前任: '前恋人 前伴侣 ex', 前男友: '前男朋友', 前女友: '前女朋友', 前夫: '', 前妻: '', 前道侣: '',
+    暗恋对象: '暗恋的人', 暗恋者: '',
+    初拥者: '', 初拥对象: '', 血族始祖: '',
+};
+const relatives = new Map(Object.entries(RELATIONS).flatMap(([role, names]) =>
+    [role, ...names.split(' ').filter(Boolean)].map(word => [word, role])));
+const relationWord = new RegExp([...relatives.keys()].sort((a, b) => b.length - a.length)
+    .map(word => /^[a-z]/.test(word) ? `\\b${word}\\b` : word).join('|'), 'i');
+const roleEnd = new RegExp(`(${relationWord.source})$`, 'i');
+function mentionPattern(extra) {
+    // Custom terms are short, literal Han strings validated at extraction.
+    const prefix = [...extra].sort((a, b) => b.length - a.length).map(term => term + '|').join('');
+    return new RegExp(`([我你]的?|\\b(?:my|your)\\s+)?(${prefix}${relationWord.source})`, 'gi');
+}
+const mentions = mentionPattern([]);
+export const personName = /^(?=.{2,36}$)(?:[\u3400-\u9fff]{2,5}|[\u3400-\u9fff]+(?:·[\u3400-\u9fff]+){1,3}|\p{Script=Latin}+(?:[ ’'-]\p{Script=Latin}+)*)$/u;
+const parentType = role => /^(?:母亲|[生继养]母)$/.test(role) ? '母亲'
+    : /^(?:父亲|[生继养]父)$/.test(role) ? '父亲' : role === '家长' ? role : '';
+const genderOf = role => /^(?:母亲|[生继养岳]母|外?祖母|外?孙女|[表堂][姐妹]|姐姐|妹妹|女儿|妻子|姑姑|姨妈|侄女|外甥女|婆婆|嫂子|弟媳|舅妈|前?女友|未婚妻|前妻)$/.test(role) ? '女'
+    : /^(?:父亲|[生继养岳姑姨]父|外?祖父|孙子|外孙|[表堂][哥弟]|哥哥|弟弟|儿子|丈夫|舅舅|叔叔|伯父|侄子|外甥|公公|姐夫|妹夫|前?男友|未婚夫|前夫)$/.test(role) ? '男' : '';
+const partnerRole = /^(?:爱人|男友|女友|妻子|丈夫|道侣)$/;
+const engaged = /^(?:婚约对象|未婚夫|未婚妻)$/;
+const formerPartner = /^(?:前任|前男友|前女友|前夫|前妻|前道侣)$/;
+const familyRole = role => (genderOf(role) && !partnerRole.test(role) && !engaged.test(role) && !formerPartner.test(role))
+    || ['家长', '孩子', '祖父母', '外祖父母'].includes(role);
+const breakup = /^(?:但|然而|后来|随后|最终|现在|如今|双方|两人|我们|还是|现|早|就|已|经|却|又|都|正式|和平|[。；，,;！!\s])*(分手|离婚|分开|分道扬镳|解除[了过]?(?:婚约|伴侣关系|道侣关系)|退婚)/;
+
+// A reunion must continue the same subject immediately. Do not use a later
+// partner's story to revive a relationship, or assume a marriage was restored.
+export function partnerEvidence(source, quote) {
+    const at = source.indexOf(quote);
+    if (at < 0) return quote;
+    const next = source.slice(at + quote.length, at + quote.length + 80);
+    const end = breakup.exec(next);
+    if (!end) return quote;
+    const reunion = /^了?(?:之后|以后|后(?!来)|[。；，,;！!\s]+)(?:但|后来|随后|我们|两人|双方|又|重新|终于|[，,\s])*(复合|复婚)了?(?=[。；，,;！!\s]|$)/.exec(next.slice(end[0].length));
+    if (!reunion || (end[1] === '离婚' ? reunion[1] !== '复婚' : !/^(分手|分开)$/.test(end[1]))) return null;
+    const update = end[0] + reunion[0];
+    return breakup.test(next.slice(update.length)) ? null : quote + update;
+}
+const groups = {
+    家长: ['母亲', '父亲'], 祖父母: ['祖母', '祖父'], 外祖父母: ['外祖母', '外祖父'],
+    孩子: ['女儿', '儿子'], 年长手足: ['姐姐', '哥哥'], 年幼手足: ['妹妹', '弟弟'],
+    父亲的兄弟: ['叔叔', '伯父'],
+};
+const reverseGroup = {
+    女儿: '家长', 儿子: '家长', 孩子: '家长', 孙女: '祖父母', 孙子: '祖父母', 外孙女: '外祖父母', 外孙: '外祖父母',
+    妹妹: '年长手足', 弟弟: '年长手足', 姐姐: '年幼手足', 哥哥: '年幼手足',
+};
+
+function inverse(role, sex) {
+    if (role === '爱人' || role === '道侣' || role === '前道侣') return role;
+    if (formerPartner.test(role)) return '前任';
+    if (engaged.test(role)) return !sex ? '婚约对象' : sex === '女' ? '未婚妻' : '未婚夫';
+    if (role === '暗恋对象') return '暗恋者';
+    if (role === '暗恋者') return '暗恋对象';
+    if (role === '男友' || role === '女友') return !sex ? '爱人' : sex === '女' ? '女友' : '男友';
+    if (role === '妻子' || role === '丈夫') return !sex ? '爱人' : sex === '女' ? '妻子' : '丈夫';
+    if (role === '初拥对象') return '初拥者';
+    if (role === '初拥者') return '初拥对象';
+    if (role === '学生') return '老师';
+    if (role === '徒弟') return '师父';
+    if (role === '老师') return '学生';
+    if (role === '师父') return '徒弟';
+    const group = parentType(role) ? '孩子' : reverseGroup[role];
+    if (group) return sex ? groups[group][sex === '女' ? 0 : 1] : group;
+    if (!sex) return;
+    if (/^祖[父母]$/.test(role)) return sex === '女' ? '孙女' : '孙子';
+    if (/^外祖[父母]$/.test(role)) return sex === '女' ? '外孙女' : '外孙';
+    if (/^侄[子女]$/.test(role)) return sex === '女' ? '姑姑' : '父亲的兄弟';
+    if (/^外甥女?$/.test(role)) return sex === '女' ? '姨妈' : '舅舅';
+    if (/^(姑姑|伯父|叔叔)$/.test(role)) return sex === '女' ? '侄女' : '侄子';
+    if (/^(舅舅|姨妈)$/.test(role)) return sex === '女' ? '外甥女' : '外甥';
+    if (/^[堂表]/.test(role)) return role[0] + (/[哥姐]/.test(role) ? sex === '女' ? '妹' : '弟' : sex === '女' ? '姐' : '哥');
+}
+
+// Read complete assertions about one subject. Keep the user's literal tokens
+// here without evaluating macros or adding them to ordinary text search.
+function personRef(raw, { user, char }) {
+    const name = raw.trim();
+    if (!name) return '';
+    if (/^(?:\{\{\s*user\s*\}\}|<user>|user|主角)$/i.test(name) || name === user) return '主角';
+    if (/^(?:\{\{\s*char\s*\}\}|<char>|本角色)$/i.test(name)) return char || '';
+    return personName.test(name) && !/[的我你她他]/.test(name) ? name : '';
+}
+
+// Admit an unfamiliar title only where a profile explicitly identifies a
+// person as someone's X. Unknown roles have no implicit opposite direction.
+const humanSuffix = '[人者师士女男侍仆卫官使徒伴友属臣将主客长]';
+const titlePattern = new RegExp(`^[\\u3400-\\u9fff]{1,11}${humanSuffix}$`);
+const possibleTitle = new RegExp(`的[\\u3400-\\u9fff]{1,11}${humanSuffix}`);
+const customRole = term => titlePattern.test(term) && !/[的我你他她了是]|曾经|以前|假冒|冒充/.test(term);
+
+function relationshipPair(value, field, title) {
+    // Normalize a short English assertion to the same two ends as a
+    // Chinese profile. Keep the input wording in the inspector.
+    const child = /^my (\w+) is (.+)$/i.exec(value);
+    if (child) return ['我', child[1].toLowerCase(), child[2]];
+    const parent = /^(.+?) (?:am|is) (.+?)[’']s (\w+)$/i.exec(value);
+    if (parent) return [parent[2], parent[3].toLowerCase(), /^i$/i.test(parent[1]) ? '我' : parent[1]];
+    const pair = value.split(/\s*[是:]\s*/);
+    if (pair.length === 1 && field) pair.unshift(title);
+    if (pair.length !== 2) return;
+    // “我的女儿是甲” and “甲是我的女儿” contain the same assertion.
+    for (const side of [0, 1]) {
+        const split = pair[side].indexOf('的');
+        if (split > 0) {
+            const term = pair[side].slice(split + 1).trim();
+            if (relatives.has(term) || customRole(term)) return [pair[side].slice(0, split).trim(), term, pair[1 - side]];
+            continue;
+        }
+        const term = roleEnd.exec(pair[side]);
+        if (!term) continue;
+        const owner = pair[side].slice(0, term.index).replace(/的\s*$/, '').trim();
+        if (owner || value.includes(':')) return [owner || title, term[0].toLowerCase(), pair[1 - side]];
+    }
+}
+
+export function hasLiteralRelation(line) {
+    const pair = relationshipPair(line.normalize('NFKC'), false, '');
+    return !!pair && relatives.has(pair[1]);
+}
+
+function profileRelations(row, context, unique) {
+    const { title, source } = row;
+    if (!source || !personName.test(title) || !(row.suggestions?.length || relationWord.test(source) || /(?:是|身份|关系)[^。！？\n]{1,40}的/.test(source))) return [];
+    const text = profileText(source);
+    const statements = [];
+    let sex, identity, named;
+    for (const raw of text.split(/[，,。；;！!.\n]/)) {
+        // Skip prose that cannot contain a field or an assertion. Preserve
+        // reporting clauses since they can invalidate the following text.
+        if (!/[是:：】\]］\uff21-\uff5a]|\b(?:is|am)\b|(?:说|问|假如|如果|传闻|声称|例如)\s*$/i.test(raw)) continue;
+        const original = raw.trim();
+        const part = original.normalize('NFKC').replace(/^[>*#•-]+\s*/, '').replace(/\s+/g, ' ');
+        if (/(?:说|问|假如|如果|据说|传闻|声称|例如)[:\s]*$/.test(part)) return [];
+        const field = /^(?:【|\[)?(姓名|性别|身份|关系|亲属|家庭关系|name|gender|sex|role)\s*(?:[】\]]:?|:)\s*(.*)$/i.exec(part);
+        if (!field && /:$/.test(part)) return [];
+        if (field && /^(?:姓名|name)$/i.test(field[1])) {
+            if (named || field[2] !== title) return [];
+            named = true;
+        } else if (field && /^(?:性别|gender|sex)$/i.test(field[1])) {
+            const gender = /^([男女])性?$/.exec(field[2])?.[1] || (/^female$/i.test(field[2]) ? '女' : /^male$/i.test(field[2]) ? '男' : '');
+            if (sex && sex !== gender) return [];
+            if (gender) { sex = gender; identity = original; }
+        } else if (relationWord.test(part) || part.includes('的')) {
+            statements.push({ value: field?.[2] ?? part, original, field: !!field });
+        }
+    }
+    if (!row.plainTitle && !named) return [];
+    const self = name => name === '我' || name === title;
+    const facts = [];
+    for (const { value, original, field } of statements) {
+        // A new declaration names its own partner. Do not revive a prior
+        // relationship based on a reunion with somebody else.
+        const current = value.replace(/^(?:现在|如今|目前)我(?:又|仍然|仍|依然)?(?=是)/, '我');
+        const pair = relationshipPair(current, field, title);
+        if (!pair) continue;
+        const [left, term, right] = pair;
+        const role = relatives.get(term) || (customRole(term) && term);
+        if (!role || self(left) === self(right)) continue;
+        const evidence = partnerRole.test(role) || engaged.test(role) ? partnerEvidence(text, original) : original;
+        if (!evidence) continue;
+        const reverse = self(left);
+        const owner = personRef(reverse ? right : left, context);
+        if (!owner || owner === personRef(title, context)) continue;
+        if (reverse && owner !== '主角' && (named || row.literalTitle)) {
+            facts.push({ owner: personRef(title, context), target: owner, role, profile: [evidence], score: 3 });
+        }
+        const result = reverse ? inverse(role, sex) : role;
+        if (!result || (sex && genderOf(result) && genderOf(result) !== sex)) continue;
+        const profile = [evidence];
+        if (reverse && identity && genderOf(result)) profile.push(identity);
+        facts.push({ owner, role: result, profile, score: groups[result] ? 1 : reverse ? 2 : 3 });
+    }
+    // A suggestion must pass the same identity, gender and uniqueness checks.
+    if (unique) for (const hint of row.suggestions || []) {
+        const owner = personRef(hint.owner, context);
+        const role = relatives.get(hint.role) || hint.role;
+        if (!owner || owner === personRef(title, context) || (sex && genderOf(role) && genderOf(role) !== sex)) continue;
+        if (facts.some(f => f.owner === owner && f.profile.some(part => hint.profile[0].includes(part)))) continue;
+        facts.push({ ...hint, owner, role });
+    }
+    return facts;
+}
+
+function indexRelations({ rows }, context) {
+    const byOwner = new Map(), extra = new Set(), profiles = new Map();
+    for (const [i, row] of rows.entries()) {
+        if (!row.title) continue;
+        if (!profiles.has(row.world)) profiles.set(row.world, new Map());
+        const names = profiles.get(row.world);
+        names.set(row.title, names.has(row.title) ? null : i);
+    }
+    for (const [source, row] of rows.entries()) {
+        const facts = profileRelations(row, context, profiles.get(row.world)?.get(row.title) === source);
+        for (const fact of facts) {
+            let i = source;
+            if (fact.target) {
+                i = profiles.get(row.world)?.get(fact.target);
+                if (i == null) continue;
+                fact.source = source;
+            }
+            if (!relatives.has(fact.role) && !groups[fact.role]) extra.add(fact.role);
+            if (!byOwner.has(fact.owner)) byOwner.set(fact.owner, new Map());
+            const byRole = byOwner.get(fact.owner);
+            const type = parentType(fact.role);
+            const keys = new Set([fact.role, ...(groups[fact.role] || [])]);
+            if (type) { keys.add(type); keys.add('家长'); }
+            if (/^外?祖[父母]$/.test(fact.role)) keys.add(fact.role.startsWith('外') ? '外祖父母' : '祖父母');
+            if (/^(女儿|儿子)$/.test(fact.role)) keys.add('孩子');
+            if (partnerRole.test(fact.role)) keys.add('爱人');
+            if (formerPartner.test(fact.role)) keys.add('前任');
+            if (engaged.test(fact.role)) keys.add('婚约对象');
+            for (const key of keys) {
+                if (!byRole.has(key)) byRole.set(key, []);
+                byRole.get(key).push({ i, fact });
+            }
+        }
+    }
+    return { user: context.user, char: context.char, byOwner, profiles, pattern: extra.size ? mentionPattern(extra) : mentions };
+}
+
+// Only these kinship compositions have a definite meaning. Look up both
+// original edges, never recurse on derived edges or inject the intermediate.
+const viaParent = {
+    叔叔: ['父亲', '弟弟'], 伯父: ['父亲', '哥哥'], 姑姑: ['父亲', '姐姐', '妹妹'],
+    舅舅: ['母亲', '哥哥', '弟弟'], 姨妈: ['母亲', '姐姐', '妹妹'],
+    祖父: ['父亲', '父亲'], 祖母: ['父亲', '母亲'], 外祖父: ['母亲', '父亲'], 外祖母: ['母亲', '母亲'],
+    祖父母: ['父亲', '家长'], 外祖父母: ['母亲', '家长'],
+};
+
+function candidatesFor({ rows, relations }, { owner, role, step: specified }, eligible) {
+    const candidates = new Map();
+    const allowed = i => i == null || !eligible || eligible.has(rows[i].key);
+    const valid = edge => allowed(edge.i) && allowed(edge.fact.source);
+    const add = (i, fact) => {
+        if (!candidates.has(i) || candidates.get(i).score < fact.score) candidates.set(i, fact);
+    };
+    const direct = relations.byOwner.get(owner);
+    // “姨妈” alone cannot prove which one is the mother's older sister.
+    const ambiguousStep = specified && viaParent[role].length > 2;
+    for (const edge of ambiguousStep ? [] : direct?.get(role) || []) {
+        if (!valid(edge)) continue;
+        // “My child is X” is weaker than an explicit mother/father fact,
+        // including one recorded on X's own profile.
+        if (edge.fact.role === '家长' && role !== '家长' && direct.get('家长').some(other =>
+            other.i === edge.i && other.fact.role !== '家长' && valid(other))) continue;
+        add(edge.i, edge.fact);
+    }
+    if (!viaParent[role]) return candidates;
+    const [side, ...steps] = viaParent[role];
+    for (const parent of direct?.get(side) || []) {
+        if (parentType(parent.fact.role) !== side || !valid(parent)) continue;
+        const { title, world } = rows[parent.i];
+        const names = relations.profiles.get(world);
+        if (names?.get(title) !== parent.i) continue;
+        const family = relations.byOwner.get(title);
+        for (const step of steps) {
+            if (specified && step !== specified) continue;
+            for (const edge of family?.get(step) || []) {
+                const relative = rows[edge.i];
+                if (!valid(edge) || relative.world !== world || names.get(relative.title) !== edge.i
+                    || relative.title === owner || relative.title === relations.user || edge.i === parent.i) continue;
+                if (edge.fact.role !== step && parentType(edge.fact.role) !== step && step !== '家长') continue;
+                const sources = new Set([parent.fact.source, parent.i, edge.fact.source, edge.i]);
+                add(edge.i, { role, profile: [...parent.fact.profile, ...edge.fact.profile], score: 1.5,
+                    initialized: parent.fact.initialized || edge.fact.initialized,
+                    sources: [...sources].filter(i => i != null).map(i => rows[i].key).join('、') });
+            }
+        }
+    }
+    return candidates;
+}
+
+// Resolve a local line of dialogue independently of its enclosing message.
+// An explicit speaker takes precedence over the card name in group narration.
+function dialogue(lead, speaker, context) {
+    const tail = lead.trim().replace(/[，,]$/, '').split(/[。！？!?，,\n]/).at(-1).trim();
+    const who = name => name === '我' ? speaker : name === '你' ? '主角' : personRef(name, context);
+    const said = /^(.*?)(?:(?:对|向|跟)着?(.+?))?(?:笑着|轻声|低声|大声|小声|突然)?(?:说道|问道|喊道|说|道|问|喊|告诉)[:：]?$/.exec(tail);
+    if (said) return { from: who(said[1]), to: said[2] ? who(said[2]) : '' };
+    const addressed = /^(.+?)(?:问|告诉)(.+?)[:：]?$/.exec(tail);
+    if (addressed) return { from: who(addressed[1]), to: who(addressed[2]) };
+    if (/[:：]$/.test(tail)) return { from: who(tail.slice(0, -1)), to: '' };
+}
+
+function relationCues(index, text, context, depth) {
+    if (!relationWord.test(text) && !possibleTitle.test(text) && !index.suggestedRoles.some(term => text.includes(term))) return [];
+    if (!index.relations || index.relations.user !== context.user || index.relations.char !== context.char) {
+        index.relations = indexRelations(index, context);
+    }
+    const role = context.roles?.[depth] ?? (depth ? 'a' : 'u');
+    const speaker = role === 'u' ? '主角' : role === 'a' ? personRef(context.speakers?.[depth] || context.char || '', context) : '';
+    const cues = [];
+    const parts = text.split(/([“「『"][^”」』"]*(?:[”」』"]|$))/);
+    for (const [i, part] of parts.entries()) {
+        const quoted = i % 2 === 1;
+        const lead = quoted ? parts[i - 1] : '';
+        let said = quoted && dialogue(lead, speaker, context);
+        if (quoted && !said) {
+            // “我妈妈来了。”小雪说。 A colon instead introduces the next quote.
+            const tag = parts[i + 1].split(/[。！？!?，,\n]/, 1)[0].trim();
+            if (tag && !/[:：]$/.test(tag)) said = dialogue(tag, speaker, context);
+        }
+        let previous;
+        for (const m of part.matchAll(index.relations.pattern)) {
+            const [, prefix, word] = m;
+            const before = part.slice(Math.max(0, m.index - 64), m.index).split(/[。!?！？\n]/).at(-1);
+            const after = part.slice(m.index + m[0].length);
+            // Keep unresolved mentions for filtering only. In particular a
+            // literal "妈妈" key cannot decide who "她妈妈" refers to.
+            const cue = { owner: '', role: relatives.get(word.toLowerCase()) || word, quote: m[0], word };
+            const bare = familyRole(cue.role) && /^[“「『"]?\s*$/.test(before);
+            if (prefix || bare || before.endsWith('的') || (before && word.length >= 2)) cues.push(cue);
+            const prior = previous?.cue;
+            const join = prior && part.slice(previous.end, m.index);
+            previous = { cue, end: m.index + m[0].length };
+            if (!prefix && join === '的') {
+                // Reuse the same finite compositions as “叔叔” and “外婆”.
+                // Do not select the parent or follow a third edge.
+                const link = Object.entries(viaParent).find(([, [side, ...steps]]) =>
+                    side === prior.role && steps.includes(cue.role));
+                if (link && prior.owner && !prior.step && !after.startsWith('的')) {
+                    cue.owner = prior.owner;
+                    cue.step = cue.role;
+                    cue.role = link[0];
+                    cue.quote = prior.quote + '的' + word;
+                }
+                prior.owner = '';
+                continue;
+            }
+            if (/不是|并非|不许|别再|不要|没(?:有|见)|假如|如果|冒充|假扮/.test(before)
+                || /^(?:的(?:朋友|同事|邻居|家人)|节|桑|们)/.test(after)) continue;
+            const speech = quoted ? said : dialogue(before, speaker, context);
+            let owner, quote = m[0];
+            if (prefix) {
+                const first = /^(我|my)/i.test(prefix);
+                if (speech) owner = first ? speech.from : speech.to;
+                else if (quoted) owner = first && !lead.trim() ? speaker : '';
+                else if (!first && /^[^，,]{2,12}[，,]\s*$/.test(before) && !/^(?:这时|此时|今天|忽然|随后|回到家)/.test(before)) {
+                    owner = personRef(before.slice(0, -1), context);
+                } else owner = first ? speaker : '主角';
+            } else if (bare || (!quoted && speech && familyRole(cue.role) && /[，,：:]\s*$/.test(before))) {
+                owner = speech ? speech.from : !lead.trim() && speaker;
+            } else if (prior?.owner && /^(?:和|与|、)$/.test(join) && familyRole(prior.role) && familyRole(cue.role)) {
+                owner = prior.owner;
+                quote = prior.quote + join + word;
+            } else if (!quoted && word.length >= 2 && !/[说问喊他她]/.test(before)
+                && /^(?:我|你).{0,32}(?:想起|想到|看见|看到|见到|遇见|听见|听到)了?$/.test(before)) {
+                owner = before.startsWith('我') ? speaker : '主角';
+            } else {
+                // Treat 小雪妈妈 like 小雪的妈妈 only for a known, complete name.
+                // A second named owner starts a new clause in 小雪的妈妈和小雨的妈妈.
+                const marked = /(?:的|[’']s )$/i.test(before);
+                if (!marked && !(familyRole(cue.role) && word.length >= 2)) continue;
+                const clause = prior && /^[和与、]/.test(join) ? join.slice(1) : before;
+                const name = clause.replace(/(?:的|[’']s )$/i, '').split(/[，,、：:“「『"\s]|看见|看到|想起|告诉|问|找|见到|提到/).at(-1);
+                owner = personRef(name, context);
+                if (!marked && !index.relations.byOwner.has(owner)) continue;
+                quote = before.slice(before.lastIndexOf(name)) + word;
+            }
+            cue.owner = owner || '';
+            cue.quote = quote;
+        }
+    }
+    return cues;
+}
+
+const REACTION = /^(?:我?(?:点了点头|点点头|点头|摇了摇头|摇头)|[她他]呢|我(?:走过去[，,]?)?坐在[她他]旁边|我走到[她他]身边)[。！？!?]?$/;
+const standaloneRole = word => relatives.get(word.replace(/^(?:[我你]的?|的|(?:my|your)\s+)/i, '').toLowerCase());
+
+function roleOnly(word, cues) {
+    if (!word) return false;
+    const bare = word.replace(/^(?:[我你]的?|的|(?:my|your)\s+)/i, '');
+    return cues.some(c => c.quote === word || c.word === bare || c.role === standaloneRole(word));
+}
+
+function startsNamedPassage(body, phrase) {
+    const at = body.indexOf(phrase);
+    return at >= 0 && (!at || /[。！？，,；;：:\s]/.test(body[at - 1])) && body[at + phrase.length] !== '的';
+}
+
+function matchRelations(index, messages, eligible, hits, context, cues) {
+    const current = messages[0];
+    let depth = 0;
+    if (!cues.length && (context.roles ?? 'ua') === 'ua' && messages[1] && current.length <= 32 && REACTION.test(current)
+        && ![...hits.values()].some(h => h.priority || h.reason === 'shared')) {
+        const previous = messages[1];
+        if (TOPIC_CHANGE.test(previous) || EXIT.test(previous)) return;
+        cues = relationCues(index, previous, context, 1);
+        const last = previous.trim().replace(/[”」』"]$/, '').split(/(?<=[。！？!?])\s*(?=\S)|\n/).at(-1);
+        if (cues.length !== 1 || !cues[0].owner || !last.includes(cues[0].quote)) return;
+        const { role, owner } = cues[0];
+        if ((current.includes('她') && genderOf(role) === '男') || (current.includes('他') && genderOf(role) === '女')) return;
+        const other = scanNames(index, previous, eligible, () => {}).names.some(({ word }) =>
+            !roleOnly(word, cues) && personRef(word, context) !== owner);
+        if (other) return;
+        depth = 1;
+    }
+    for (const cue of cues) {
+        if (!cue.owner) continue;
+        const candidates = candidatesFor(index, cue, eligible);
+        const tie = candidates.size > 1 && !familyRole(cue.role);
+        for (const [i, fact] of candidates) {
+            if (hits.get(i)?.priority) continue;
+            const visit = [cue.quote], intent = depth ? [current] : [];
+            const relation = `${index.rows[i].title}是${cue.owner}的${fact.role}`;
+            const reason = tie ? 'relationTie' : fact.role === '家长' ? 'parent' : 'relation';
+            hits.set(i, { reason, priority: tie ? 0 : depth ? .8 : .9, depth, score: fact.score,
+                proof: { visit, intent, profile: fact.profile, relation, initialized: fact.initialized,
+                    source: fact.sources || index.rows[fact.source]?.key },
+                words: [...visit, ...intent, ...fact.profile] });
+        }
+    }
+}
+
+// Named references may use two previous turns. Relations and arrivals use one.
+export function recall(index, newestFirst, eligible, context = {}) {
     const current = newestFirst[0] || '';
-    const hits = matchMessage(index, current, eligible);
+    const cues = current ? relationCues(index, current, context, 0) : [];
+    const hits = matchMessage(index, current, eligible, cues);
+    if (current) matchRelations(index, newestFirst, eligible, hits, context, cues);
     const shared = new Set(), clues = new Set();
     for (const [i, hit] of hits) {
         if (hit.reason === 'shared') shared.add(i);
@@ -716,7 +1211,7 @@ export function recall(index, newestFirst, eligible) {
     if (!hasAnswer && follow) {
         for (let depth = 1; depth <= 2 && depth < newestFirst.length; depth++) {
             const earlier = newestFirst[depth];
-            const turn = matchMessage(index, earlier, eligible);
+            const turn = matchMessage(index, earlier, eligible, relationCues(index, earlier, context, depth));
             const named = [...turn].filter(([, h]) => h.priority >= PRIORITY.resolved);
             if (!named.length) {
                 if (TOPIC_CHANGE.test(earlier) || [...turn.values()].some(h => h.priority || h.reason === 'shared')) break;
@@ -738,10 +1233,10 @@ export function recall(index, newestFirst, eligible) {
     if (current) matchScene(index, newestFirst, eligible, hits);
     return new Map(Array.from(hits, ([i, hit]) => {
         const row = index.rows[i];
-        // Only an implicitly identified job profile can need its title in
-        // the prompt. Never copy a free-form comment into the entry.
-        if (row.label && ['scene', 'phrase', 'clues', 'resolved'].includes(hit.reason)
-            && !row.body.includes(row.label) && (hit.reason === 'scene' || readDuty(row))) hit.label = row.label;
+        // Never copy a free-form comment into the entry.
+        const label = hit.proof?.relation && row.plainTitle && row.literalTitle && personName.test(row.title) ? row.title : row.label;
+        if (label && !row.body.includes(label) && (['scene', 'relation', 'parent'].includes(hit.reason)
+            || (['phrase', 'clues', 'resolved'].includes(hit.reason) && readDuty(row)))) hit.label = label;
         return [row.key, hit];
     }));
 }

@@ -1,23 +1,19 @@
-// Simulate the host API boundary, keeping the production interceptor, event callback,
-// ranking, prompt builders, settings migration and diagnostic action intact.
+// The same production interceptor, event and test action run against a small ST host.
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
 import * as engine from '../recall.js';
 
 const source = await readFile(new URL('../index.js', import.meta.url), 'utf8');
-export async function makeHost(options = {}) {
-    const host = { entries: [], chat: [], chatId: 'test', char: 'tester', prompts: new Map(), requests: 0, warnings: [] };
+export async function makeHost(options = {}, dom = null) {
+    const host = { entries: [], chat: [], chatId: 'test', char: 'tester', requests: 0, saves: 0 };
     const events = {};
     const event_types = { WORLDINFO_SCAN_DONE: 'scan', CHAT_CHANGED: 'chat', APP_READY: 'ready' };
-    const extension_settings = { smartWorldInfo: { enabled: true, mode: 'hybrid', model: 'configured', ...options } };
+    const extension_settings = { smartWorldInfo: { enabled: true, mode: 'hybrid', ...options } };
     const imports = {
         '/script.js': {
             event_types, eventSource: { on: (name, callback) => events[name] = callback },
-            getRequestHeaders: () => ({}), saveSettings() {}, saveSettingsDebounced() {},
-            getCurrentChatId: () => host.chatId, characters: [], this_chid: 0,
+            saveSettingsDebounced() { host.saves++; }, getCurrentChatId: () => host.chatId, this_chid: 0,
             substituteParams: key => key.replaceAll('{{char}}', host.char),
-            setExtensionPrompt: (key, text) => host.prompts.set(key, text),
-            extension_prompt_types: { IN_PROMPT: 0 }, extension_prompt_roles: { SYSTEM: 0 },
         },
         '/scripts/extensions.js': { extension_settings, getContext: () => ({ chat: host.chat }) },
         '/scripts/world-info.js': {
@@ -31,16 +27,15 @@ export async function makeHost(options = {}) {
         },
         '/scripts/constants.js': { GENERATION_TYPE_TRIGGERS: ['normal', 'continue', 'swipe', 'quiet', 'regenerate'] },
         '/scripts/tags.js': { getTagKeyForEntity: () => null },
-        '/scripts/utils.js': { escapeHtml: x => x, getCharaFilename: () => host.char },
-        '/scripts/popup.js': { Popup: class {}, POPUP_TYPE: {} },
+        '/scripts/utils.js': { escapeHtml: x => x.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'), getCharaFilename: () => host.char },
+        '/scripts/popup.js': { Popup: class { constructor(root) { this.root = root; } show() { dom.body.append(this.root); } }, POPUP_TYPE: {} },
         './recall.js': engine,
     };
     const context = vm.createContext({
-        jQuery: callback => callback(), document: { getElementById: () => null }, window: {},
-        console: { warn: (...xs) => host.warnings.push(xs), info() {} }, Map, Set, performance,
-        AbortController, setTimeout, clearTimeout, fetch() { host.requests++; throw Error('Unexpected fetch'); },
+        jQuery: callback => callback(), document: dom || { getElementById: () => null }, Map, Set, performance,
+        fetch() { host.requests++; throw Error('Unexpected fetch'); },
     });
-    const plugin = new vm.SourceTextModule(source + '\nexport { lastDiagnostics, handleTestRecall, buildPopupHtml };', { context });
+    const plugin = new vm.SourceTextModule(source + '\nexport { lastScan, testRecall, reviewSummary, buildPopupHtml };', { context });
     await plugin.link(name => {
         const api = imports[name];
         return new vm.SyntheticModule(Object.keys(api), function () {
@@ -50,6 +45,7 @@ export async function makeHost(options = {}) {
     await plugin.evaluate();
     host.ui = plugin.namespace;
     host.settings = extension_settings;
+    host.changeChat = id => { host.chatId = id; events.chat(); };
     host.scan = async (messages, { native = [], dry = false, timedEffects, trigger = 'normal', recurse = false } = {}) => {
         host.chat = messages.map((m, i) => typeof m === 'string' ? { mes: m, is_user: (messages.length - i) % 2 === 1 } : m);
         if (!dry) context.smartWorldInfoInterceptor(host.chat, 8192, null, trigger);
@@ -57,7 +53,6 @@ export async function makeHost(options = {}) {
         const args = { activated: { entries }, sortedEntries: host.entries, timedEffects, state: { next: 0 } };
         if (recurse) await events.scan({ ...args, state: { next: 1, loopCount: 1 } });
         await events.scan(args);
-        if (host.warnings.length) throw host.warnings[0][1];
         if (host.requests) throw Error('Matching sent a network request');
         return entries;
     };

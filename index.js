@@ -1,4 +1,4 @@
-// Smart World Info 4.0. The generation hook and the inspector share one selection.
+// Smart World Info 4.1. The generation hook and the inspector share one selection.
 import {
     eventSource, event_types, saveSettingsDebounced, substituteParams, getCurrentChatId, this_chid,
 } from '/script.js';
@@ -40,7 +40,7 @@ function settings() {
         depth: clamp(raw.contextDepth, 1, 12, 4),
         pinned: splitList(raw.pinnedKeywords ?? DEFAULT_PINNED),
         categories: splitList(raw.pinnedCategories ?? '世界观, 规则, 地点, 系统'),
-        protected: raw.acuProtect === false ? [] : splitList(raw.acuProtectPrefixes ?? DEFAULT_ACU),
+        protected: raw.acuProtect === false ? null : splitList(raw.acuProtectPrefixes ?? DEFAULT_ACU),
     };
 }
 
@@ -133,12 +133,36 @@ function getRecallIndex(rows) {
     return cachedRecall.index;
 }
 
+// ACU can rename exports and temporarily turn an agent-selected row into a
+// constant. A skill description alone does not imply that ACU owns the row.
+function isDatabaseEntry(entry, title, prefixes) {
+    if (!prefixes) return false;
+    const lower = title.toLowerCase();
+    return prefixes.some(prefix => lower.includes(prefix))
+        || /^(?:ACU-\[[^\]]+\]-)?(?:外部导入-)?(?:小?总结条目|重要人物条目)\d+$/i.test(title)
+        || /<!--\s*ACU_AGENT_WORLDBOOK_TAKEOVER_META_START\b/.test(entry.comment)
+        || entry.key?.some(raw => {
+            const key = String(raw).trim();
+            return /^AM\d{4,}$/i.test(key)
+                || (/^AM\d{1,3}$/i.test(key) && entry.preventRecursion && /^\s*\|/.test(entry.content));
+        });
+}
+
+function settingText(text) {
+    // Only clean our lookup copy. ST must still scan the original codes and
+    // extension prompts, including those absent from the intercepted chat.
+    const source = String(text ?? '')
+        .replace(/<(recall|match|记忆回溯|已发生的事件概览)(?=[\s>])[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ')
+        .replace(/(?<![\p{L}\p{N}_])AM\d{4,}(?![\p{L}\p{N}_])/giu, ' ');
+    return visibleText(source);
+}
+
 function messagesFrom(chat, depth) {
     const messages = [];
     for (let i = chat.length - 1; i >= 0 && messages.length < depth; i--) {
         if (!chat[i] || chat[i].is_system || !chat[i].mes?.trim()) continue;
         // A hidden-only message must not make the preceding turn the new query.
-        messages.push(visibleText(chat[i].mes));
+        messages.push(settingText(chat[i].mes));
     }
     return messages;
 }
@@ -163,17 +187,19 @@ function selectEntries(entries, messages, { trigger = 'normal', timed, native, s
         const title = titleOf(entry);
         const row = { key, title, entry, index: rows.length, state: 'skipped', reason: '未找到独立线索' };
         rows.push(row);
-        if (entry.disable) { row.reason = '已禁用'; continue; }
         // Native effects and database rows never enter the recall corpus or its metrics.
-        const lowerTitle = title.toLowerCase();
-        const protectedEntry = s.protected.some(prefix => lowerTitle.includes(prefix));
-        const sticky = timed?.isEffectActive('sticky', entry);
+        const protectedEntry = isDatabaseEntry(entry, title, s.protected);
+        if (entry.disable && !protectedEntry) { row.reason = '已禁用'; continue; }
+        const sticky = !protectedEntry && timed?.isEffectActive('sticky', entry);
         const nativeRule = entry.delayUntilRecursion ? '延迟到递归' : entry.group?.trim() ? '酒馆分组'
             : entry.useProbability && entry.probability < 100 ? '酒馆概率规则' : '';
         if (protectedEntry || sticky || nativeRule) {
             row.state = 'native';
             row.reason = protectedEntry ? '数据库保护' : sticky ? '酒馆持续激活' : nativeRule;
-            if (native?.has(key)) retained.push(row);
+            if (native?.has(key)) {
+                row.entry = native.get(key);
+                retained.push(row);
+            }
             continue;
         }
         const blocked = blockedReason(entry, s, trigger, timed);
@@ -245,7 +271,7 @@ async function testRecall(input = '') {
     const entries = await getSortedEntries();
     if (chatId !== getCurrentChatId()) return null;
     const single = input.trim();
-    const messages = single ? [visibleText(single)] : messagesFrom(getContext().chat || [], settings().depth);
+    const messages = single ? [settingText(single)] : messagesFrom(getContext().chat || [], settings().depth);
     return selectEntries(entries, messages, { source: single ? '单句测试' : '当前对话测试' });
 }
 
@@ -266,7 +292,7 @@ function reviewSummary(result, labels, checkedMisses = false) {
 
 function buildPopupHtml() {
     return `<section id="smart-wi-modal">
-        <header><strong>世界书召回</strong><span>本地匹配 · v4.0</span></header>
+        <header><strong>世界书召回</strong><span>本地匹配 · v4.1</span></header>
         <div class="swi-query">
             <textarea id="swi-query" class="text_pole" rows="2" aria-label="测试句子" placeholder="输入一句话单独测试，留空则用当前对话"></textarea>
             <div class="swi-actions">
@@ -295,7 +321,9 @@ function renderRows(target, rows) {
     target.innerHTML = rows.map(row => {
         const i = row.index;
         const { entry, hit, state } = row;
-        const evidence = hit ? `${hit.depth ? `前 ${hit.depth} 条 · ` : ''}${hit.words.map(word => `「${word}」`).join(' + ')}` : '';
+        const codes = row.reason === '数据库保护' ? entry.key?.filter(key => /^AM\d+$/i.test(String(key).trim())) : null;
+        const evidence = hit ? `${hit.depth ? `前 ${hit.depth} 条 · ` : ''}${hit.words.map(word => `「${word}」`).join(' + ')}`
+            : codes?.length ? `· 编号 ${codes.join('、')}` : '';
         const current = labels.get(row.key);
         const button = (action, name) => `<button type="button" data-review="${action}" aria-pressed="${current === action}">${name}</button>`;
         const review = state === 'selected' ? button('correct', '正确') + button('wrong', '误选')
@@ -349,10 +377,12 @@ function showResult(result) {
     panel.testing = result !== lastScan;
     root.querySelector('#swi-last').disabled = !lastScan || !panel.testing;
     const box = root.querySelector('#swi-results');
-    const nativeCount = result.rows.filter(r => r.state === 'native').length;
+    const hasDatabase = result.rows.some(r => r.reason === '数据库保护');
+    const dbCount = result.retained.filter(r => r.reason === '数据库保护').length;
+    const database = hasDatabase ? `<span class="swi-db-count">（含数据库 ${dbCount} 条）</span>` : '';
     const extras = [...result.pinned, ...result.retained];
     box.innerHTML = `
-        <div class="swi-source"><strong>${result.source} · 选中 ${result.selected.length} 条</strong><small>上限 ${result.limit} · ${result.elapsed} ms</small></div>
+        <div class="swi-source"><strong>${result.source} · 选中 ${result.selected.length} 条设定</strong><small>上限 ${result.limit} · ${result.elapsed} ms</small></div>
         <p class="swi-input">${display(result.query || '暂无可匹配的消息')}</p>
         ${panel.testing ? '<small>本地试算，实际生成还会检查冷却、延迟和触发类型。</small>' : ''}
         <div id="swi-selected"></div>
@@ -364,8 +394,8 @@ function showResult(result) {
             <small id="swi-count"></small> <button type="button" id="swi-more" hidden>显示全部</button>
             <div id="swi-omitted"></div>
         </details>
-        <details id="swi-other"><summary>常驻 ${result.pinned.length} 条${panel.testing ? '' : ` · 酒馆保留 ${result.retained.length} 条`}</summary>
-            <small>这些条目不计入召回。共有 ${nativeCount} 条由酒馆接管，${panel.testing ? '测试不推测其激活结果。' : '下方只列本次已激活的条目。'}</small>
+        <details id="swi-other"><summary>常驻 ${result.pinned.length} 条${panel.testing ? '' : ` · 酒馆保留 ${result.retained.length} 条${database}`}</summary>
+            <small>下列条目不占动态设定名额，也不计入查准率和召回率。${panel.testing ? '单独测试不模拟数据库绿灯，请在上次生成中核对。' : '酒馆保留项只列出本次扫描已激活的条目。'}</small>
             <div id="swi-extras"></div>
         </details>`;
     const list = box.querySelector('#swi-selected');

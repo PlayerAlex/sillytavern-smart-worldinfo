@@ -132,6 +132,92 @@ test('native recursion, group and probability conditions cannot be bypassed by t
     assert.deepEqual(selected(h.ui.lastScan), []);
 });
 
+test('database chapters follow the original green lights, including exports without ACU prefixes', async () => {
+    const h = await makeHost({ maxEntries: 1 });
+    const chapter = (n, title, key) => entry(n, title, `| ${key} | 钟楼下的铜铃 |`, {
+        key: [key], preventRecursion: true, position: 4, depth: 2, role: 0, order: 80,
+    });
+    const rows = [
+        chapter(1, 'TavernDB-ACU-CustomExport-纪要-1', 'AM0001'),
+        chapter(2, '总结条目2', 'AM0002'),
+        chapter(3, '外部导入-小总结条目3', 'AM0003'),
+        chapter(4, '旅行札记', 'AM0004'),
+        chapter(5, 'ACU-[A]-TavernDB-ACU-CustomExport-纪要-5', 'AM0005'),
+        entry(6, '重要人物条目1', '| 水手 | 钟楼下的铜铃 |', { key: ['水手'] }),
+        entry(7, 'TavernDB-ACU-CustomExport-纪要索引', 'AM0001 AM0002', { constant: true }),
+    ];
+    const location = entry(8, '雪港', '北方的港口');
+    h.entries = [...rows, location];
+    const native = [rows[0], { ...rows[1], content: '酒馆已展开的正文' }, rows[3], rows[6]];
+    const all = await h.scan(['雪港。'], { native, recurse: true });
+    assert.deepEqual(keys(all), ['book.1', 'book.2', 'book.4', 'book.7', 'book.8']);
+    for (const row of native) assert.equal(all.get(`book.${row.uid}`), row);
+    assert.deepEqual(selected(h.ui.lastScan), ['book.8']);
+    assert.equal(h.ui.lastScan.retained.length, 4);
+    assert.ok(h.ui.lastScan.rows.slice(0, rows.length).every(r => r.state === 'native' && !r.hit));
+
+    // A matching code, name or verbatim text does not authorize bypassing the host.
+    assert.deepEqual(keys(await h.scan(['水手，钟楼下的铜铃，AM0003 AM0004'])), []);
+    h.settings.smartWorldInfo.maxEntries = 0;
+    assert.deepEqual(keys(await h.scan(['AM0001'], { native: [rows[2], rows[4]] })), ['book.3', 'book.5']);
+    assert.equal(h.requests, 0);
+});
+
+test('ACU control blocks stay in chat for the host and cannot trigger setting keywords, regexes or filters', async () => {
+    const h = await makeHost();
+    const db = entry(1, '日志', '第一章', { key: ['AM0001'] });
+    h.entries = [db, entry(2, '雪港'), entry(3, '旧塔'), entry(4, '通道', '通行', { key: ['/铜铃/'] }),
+        entry(5, '密室', '封闭', { selective: true, keysecondary: ['旧塔'] }),
+        entry(6, 'AM0001型飞艇', '航空器', { key: ['TEAM0001'] })];
+    const text = '前往雪港和密室。<match>AM0001 | 旧塔</match>\n<recall>AM0001 | 铜铃</recall>';
+    const message = { mes: text, is_user: true };
+    assert.deepEqual(keys(await h.scan([message], { native: [db] })), ['book.1', 'book.2']);
+    assert.equal(message.mes, text);
+    assert.deepEqual(selected(await h.ui.testRecall(text)), ['book.2']);
+    assert.deepEqual(keys(await h.scan(['旧塔', '<recall>AM0001 | 旧塔'], { native: [db] })), ['book.1']);
+    assert.deepEqual(keys(await h.scan(['<记忆回溯>旧塔</记忆回溯><已发生的事件概览>铜铃</已发生的事件概览>'])), []);
+    assert.deepEqual(keys(await h.scan(['TEAM0001'])), ['book.6']);
+    assert.deepEqual(keys(await h.scan(['AM0001型飞艇'])), ['book.6']);
+});
+
+test('chapter keys are isolated by book and raw code lists cannot satisfy regular setting filters', async () => {
+    const h = await makeHost({ maxEntries: 1 });
+    const chapter = entry(1, '航海日志', '| 航海 |', { key: ['AM0001'], position: 4, depth: 3, role: 1 });
+    const other = { ...chapter, world: 'second', content: '| 远航 |', depth: 2, role: 0 };
+    const extra = entry(2, '星图', '观测', { key: ['/AM\\d{4,}/'] });
+    const room = entry(3, '资料室', '室内', { selective: true, keysecondary: ['AM0001'] });
+    h.entries = [chapter, other, extra, room, entry(4, '雪港')];
+    const msg = '去资料室。AM0001, AM0002';
+    const result = await h.scan([msg], { native: [other] });
+    assert.deepEqual(keys(result), ['second.1']);
+    assert.equal(result.get('second.1'), other);
+    assert.equal(h.ui.lastScan.retained[0].entry, other);
+    assert.deepEqual(selected(await h.ui.testRecall(msg)), []);
+    const both = await h.scan(['雪港'], { native: [chapter, other, other] });
+    assert.deepEqual(keys(both), ['book.1', 'book.4', 'second.1']);
+    assert.equal(h.ui.lastScan.retained.length, 2);
+    assert.deepEqual(selected(h.ui.lastScan), ['book.4']);
+    assert.equal(h.requests, 0);
+});
+
+test('ACU takeover survives a temporary constant flag; skill descriptions alone stay searchable', async () => {
+    const h = await makeHost({ maxEntries: 1 });
+    const meta = '<!-- ACU_AGENT_WORLDBOOK_TAKEOVER_META_START\n{"version":1,"kind":"agent_worldbook_takeover"}\nACU_AGENT_WORLDBOOK_TAKEOVER_META_END -->';
+    const controlled = entry(1, `旧塔\n${meta}`, '石塔', { constant: true });
+    const ordinary = entry(2, '雪港\n<!-- ACU_SKILL_META_START\n{"description":"北方海港"}\nACU_SKILL_META_END -->');
+    const chapter = entry(3, '日志', '| AM7 | 旅行 |', { key: ['AM7'], preventRecursion: true });
+    h.entries = [controlled, ordinary, chapter, entry(4, '短波机', '设备', { key: ['AM5'] })];
+    assert.deepEqual(keys(await h.scan(['雪港'], { native: [controlled, chapter] })), ['book.1', 'book.2', 'book.3']);
+    assert.deepEqual(selected(h.ui.lastScan), ['book.2']);
+    assert.deepEqual(keys(await h.scan(['旧塔和日志'])), []);
+    controlled.disable = true;
+    assert.deepEqual(keys(await h.scan(['AM5，旧塔'])), ['book.4']);
+    controlled.disable = false;
+    controlled.constant = false;
+    controlled.comment = '旧塔';
+    assert.deepEqual(selected(await h.ui.testRecall('旧塔')), ['book.1']);
+});
+
 test('manual precision and recall never invent labels or count pinned entries', async () => {
     const h = await makeHost();
     h.entries = [entry(1,'甲板'),entry(2,'桅杆'),entry(3,'风帆'),entry(4,'规则')];

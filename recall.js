@@ -3,8 +3,14 @@ const STOP = new Set(('这个 那个 这些 那些 他们 她们 我们 你们 �
     '什么 怎么 为什么 然后 还是 已经 现在 自己 一个 一下 一些 只是 没有 就是 如果 可以 时候 因为 ' +
     '所以 但是 还有 说着 说道 开始 继续 起来 过来 出去 进行 需要 可能 一直 非常 对方 角色 人物 介绍 ' +
     'the and are you she that this for with her his from was have').split(' '));
-const DISCOURSE = /为什么|怎么(?:样)?|什么(?:时候)?|有没有|会不会|好不好|能不能|是不是|没有|已经|刚才|现在|今天|昨天|明天|这次|然后|于是|好像|似乎|([看想问说听试等瞧走笑])\1|[的了着吗呢吧啊呀哦嗯嘛啦]/g;
-const FOLLOW_UP = /那件|那位|那次|那些|这件|这位|刚才|先前|后来呢|结果呢|接着呢|还记得|下落|[他她它](?:们)?(?:呢|的|还|现在|怎么|到底|在|说|有|是|会|去|要|能|想|[？?])|^(?:[他她它]|那人|此人)|\b(?:he|she|they|that one)\b/i;
+const DISCOURSE = /为什么|怎么(?:样)?|什么(?:时候)?|有没有|会不会|好不好|能不能|是不是|没有|已经|刚才|现在|今天|昨天|明天|这次|然后|于是|好像|似乎|([看想问说听试等瞧走笑])\1|[吗呢吧啊呀哦嗯嘛啦]/g;
+const PARTICLE = /[的了着]/;
+// Conversational wording may support an independent clue, but cannot anchor one.
+const CASUAL = /到底|有些|还没|(?:[我你他她它]也?不)?知道|觉得|不好意思/g;
+const SENTENCE_END = /[。！？!?\r\n；;.]/;
+const NEAR = 64;
+const MAX_PHRASE = 18;
+const FOLLOW_UP = /那件|那位|那些|这件|这位|[他她它](?:们)?(?:呢|的|还|现在|怎么|到底|在|说|有|是|会|去|要|能|想|[？?])|^(?:[他她它]|那人|此人)|\b(?:he|she|they|that one)\b/i;
 const TOPIC_CHANGE = /换(?:个|一个)?话题|另一个问题|镜头(?:一)?转|切换场景|场景切换|转场到|说点别的/;
 const FILLER = /^(?:嗯|好[的吧啊]?|哦|是[啊的]?|行|知道了|继续|笑了笑|ok(?:ay)?|yes|no|[\s\p{P}\p{S}])+$/iu;
 
@@ -27,7 +33,11 @@ function* terms(text) {
         for (let i = 0; i < word.length - 1; i++) {
             for (let size = 2; size <= 3 && i + size <= word.length; size++) {
                 const token = word.slice(i, i + size);
-                if (!STOP.has(token)) yield [token, match.index + i];
+                // An exact trigram with one particle can corroborate another clue.
+                // Do not count a particle as a word or an independent anchor.
+                const support = PARTICLE.test(token);
+                if (support && (size < 3 || PARTICLE.test(token.replace(PARTICLE, '')))) continue;
+                if (!STOP.has(token)) yield [token, match.index + i, support];
             }
         }
     }
@@ -114,11 +124,11 @@ export function buildRecallIndex(documents, parseRegex = () => null) {
     return { rows, buckets, patterns, postings: buildPostings(rows) };
 }
 
-// Match longest eligible name at each position. Mask it so the same text cannot
-// also become independent body evidence for a different entry.
+// Preserve offsets. A name alone cannot serve as body evidence, but it may
+// qualify an independent property in the same setting, e.g. 雪港的宵禁.
 function scanNames(index, text, eligible, record) {
     const lower = text.toLowerCase();
-    const rest = [];
+    const rest = [], names = [];
     let last = 0;
     for (let start = 0; start < lower.length; start++) {
         const bucket = index.buckets.get(lower[start]);
@@ -142,59 +152,99 @@ function scanNames(index, text, eligible, record) {
             const weak = (name.length === 1 && text !== name) || STOP.has(folded);
             record(i, weak ? 'weak' : shared ? 'shared' : title ? 'title' : 'keyword', [name]);
         }
-        rest.push(text.slice(last, start));
+        rest.push(text.slice(last, start), ' '.repeat(length));
+        if (length >= 2 && !STOP.has(owners[0].folded)) names.push({ at: start, word: text.slice(start, start + length) });
         last = start + length;
         start = last - 1;
     }
     rest.push(text.slice(last));
-    return rest.join(' ');
+    return { rest: rest.join(''), names };
 }
 
-// A sequence of adjacent query hits is a phrase only if it occurs verbatim in
-// the same field of the entry. Never glue unrelated words together for display.
-function findPhrase(row, hits, text) {
+// A property can be shared by several entries. Check the full evidence
+// against the posting list of that property, not every entry in the book.
+function uniqueTo(index, i, hit, matches) {
+    if (hit.unique) return true;
+    const list = index.postings.get(hit.word);
+    for (let j = 0; j < list.length; j += 2) {
+        if (list[j] !== i && matches(index.rows[list[j]])) return false;
+    }
+    return true;
+}
+
+function informativePhrase(phrase, text, end) {
+    // A question can share the first character of its predicate with the source.
+    // Do not let that character complete a short quote unless the rest also matches.
+    if (phrase.endsWith('有') && text.startsWith('什么', end)) phrase = phrase.slice(0, -1);
+    const core = phrase.replace(DISCOURSE, ' ').replace(/[的了着]/g, ' ');
+    if (core.replaceAll(' ', '').length < 4) return false;
+    const specific = core.replace(CASUAL, ' ');
+    return specific === core || /[\u3400-\u9fff]{3}/.test(specific) || specific.replaceAll(' ', '').length >= 5;
+}
+
+// A repeated seed has the same possible quotes up to the next punctuation.
+// Do this once for the query, before fanning out to the posting list.
+function newPhraseContext(text, at, word, seen) {
+    const end = at + word.length;
+    const left = text.slice(Math.max(0, at - MAX_PHRASE), at).match(/[\u3400-\u9fff]*$/)[0];
+    const right = text.slice(end, end + MAX_PHRASE).match(/^[\u3400-\u9fff]*/)[0];
+    if (left.length + word.length + right.length < 4) return false;
+    const key = left + '\0' + word + '\0' + right;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+}
+
+// Extend a real index hit in both directions in one field. The original text
+// keeps particles and names intact. Neither a name nor a particle is a seed.
+function findPhrase(index, i, hits, text) {
+    const row = index.rows[i];
     let best = '';
-    for (let i = 0; i < hits.length; i++) {
-        const first = hits[i];
-        let distinctive = first.unique;
-        for (let j = i + 1; j < hits.length; j++) {
-            const last = hits[j];
-            const end = last.at + last.word.length;
-            if (end - first.at > 18) break;
-            distinctive ||= last.unique;
-            if (!distinctive || last.at < first.at + first.word.length || end - first.at <= best.length) continue;
-            const phrase = text.slice(first.at, end);
-            if (!/^[\u3400-\u9fff]+$/.test(phrase)) continue;
-            if (row.description.includes(phrase) || row.body.includes(phrase) || row.names.includes(phrase)) best = phrase;
+    for (const hit of hits) {
+        if (!hit.seed) continue;
+        const { at, word } = hit;
+        for (const field of [row.description, row.body, row.names]) {
+            for (let pos = field.indexOf(word); pos !== -1; pos = field.indexOf(word, pos + 1)) {
+                let a = at, b = at + word.length;
+                while (b - a < MAX_PHRASE && a > 0 && text[a - 1] === field[pos + a - at - 1] && /[\u3400-\u9fff]/.test(text[a - 1])) a--;
+                while (b - a < MAX_PHRASE && b < text.length && text[b] === field[pos + b - at] && /[\u3400-\u9fff]/.test(text[b])) b++;
+                if (b - a <= best.length || b - a < (hit.unique ? 4 : 5)) continue;
+                const phrase = text.slice(a, b);
+                if (!informativePhrase(phrase, text, b)) continue;
+                if (!uniqueTo(index, i, hit, r => r.body.includes(phrase) || r.description.includes(phrase) || r.names.includes(phrase))) continue;
+                best = phrase;
+                if (best.length === MAX_PHRASE || best.length === text.length) return best;
+            }
         }
     }
     return best;
 }
 
+// Token ends are nondecreasing (2/3 Han characters or one whole Latin word).
 // Weighted interval scheduling prevents overlapping n-grams from voting twice.
-function independentClues(hits) {
-    const best = [{ score: 0 }];
+function independentScore(hits) {
+    const best = [0];
     for (const hit of hits) {
         let n = best.length - 1;
         while (n && hits[n - 1].at + hits[n - 1].word.length > hit.at) n--;
-        const prev = best[n];
-        const score = prev.score + hit.weight;
-        const skip = best[best.length - 1];
-        best.push(score > skip.score ? { score, hit, prev } : skip);
+        best.push(Math.max(best.at(-1), best[n] + hit.weight));
     }
-    const clues = [];
-    for (let node = best.at(-1); node.hit; node = node.prev) clues.push(node.hit);
-    return clues.reverse();
+    return best.at(-1);
 }
 
-function nearInEntry(row, a, b) {
+function nearInEntry(row, a, b, sameClause) {
+    const fold = !row.sensitive && /[a-z]/i.test(a + b);
+    const left = fold ? a.toLowerCase() : a;
+    const right = fold ? b.toLowerCase() : b;
+    if (left === right) return false;
     for (const field of [row.description, row.body, row.names]) {
-        const source = row.sensitive ? field : field.toLowerCase();
-        const left = row.sensitive ? a : a.toLowerCase();
-        const right = row.sensitive ? b : b.toLowerCase();
+        const source = fold ? field.toLowerCase() : field;
         let i = source.indexOf(left), j = source.indexOf(right);
         while (i >= 0 && j >= 0) {
-            if (Math.abs(i - j) <= 64 && (i + left.length <= j || j + right.length <= i)) return true;
+            if (Math.abs(i - j) <= NEAR && (i + left.length <= j || j + right.length <= i)) {
+                const between = source.slice(Math.min(i, j), Math.max(i, j));
+                if (!SENTENCE_END.test(between) && !(sameClause && /[,，]/.test(between))) return true;
+            }
             if (i < j) i = source.indexOf(left, i + 1);
             else j = source.indexOf(right, j + 1);
         }
@@ -202,41 +252,87 @@ function nearInEntry(row, a, b) {
     return false;
 }
 
-function lexicalHits(index, text, eligible) {
+// Both lists are in query order. Recheck the local context at every occurrence,
+// but search the source only once per distinct word pair.
+function findPair(index, i, anchors, hits, text, byName = false) {
+    const rejected = new Map();
+    let first = 0, best, weight = 0;
+    for (let k = 0; k < anchors.length; k++) {
+        const anchor = anchors[k];
+        if (byName ? !/^[\u3400-\u9fff]+$/.test(anchor.word) : anchor.weight <= weight) continue;
+        const left = Math.max(anchor.at - NEAR, byName && k ? anchors[k - 1].at + anchors[k - 1].word.length : 0);
+        const right = Math.min(anchor.at + NEAR, byName && anchors[k + 1] ? anchors[k + 1].at - 1 : text.length);
+        while (first < hits.length && hits[first].at < left) first++;
+        if (!rejected.has(anchor.word)) rejected.set(anchor.word, new Set());
+        const misses = rejected.get(anchor.word);
+        for (let j = first; j < hits.length && hits[j].at <= right; j++) {
+            const hit = hits[j];
+            if (misses.has(hit.word) || anchor.word.includes(hit.word) || hit.word.includes(anchor.word)) continue;
+            const a = anchor.at < hit.at ? anchor : hit, b = a === anchor ? hit : anchor;
+            if (a.at + a.word.length > b.at) continue;
+            const between = text.slice(a.at + a.word.length, b.at);
+            if (SENTENCE_END.test(between) || TOPIC_CHANGE.test(between)) continue;
+            if (byName) {
+                if (hit.support || hit.word.charCodeAt(0) < 0x3400 || /[,，](?!\s*[和与跟及或])/.test(between)) continue;
+                if (hit.word.length === 2 && (!hit.unique || (between && !/[的在有是于和与跟]/.test(between)))) continue;
+            } else if (!anchor.unique && (hit.word.length < 3 || anchor.word.charCodeAt(0) < 0x3400)) {
+                continue;
+            }
+            const matches = row => nearInEntry(row, anchor.word, hit.word, byName && hit.word.length === 2);
+            if (!matches(index.rows[i]) || !uniqueTo(index, i, byName ? hit : anchor, matches)) {
+                misses.add(hit.word);
+                continue;
+            }
+            best = [anchor.word, hit.word];
+            if (byName) return best;
+            weight = anchor.weight;
+            break;
+        }
+    }
+    return best;
+}
+
+function lexicalHits(index, text, { rest, names }, eligible) {
+    // The question prefix in “银月环有什么用” is not evidence for “银月环有暗槽”.
+    rest = rest.replace(/有(?=什么)/g, ' ');
+    const anchorText = text.replace(CASUAL, word => ' '.repeat(word.length));
     const candidates = new Map();
-    const seen = new Set();
-    for (const [word, at] of terms(text)) {
+    const seen = new Set(), contexts = new Set();
+    for (const [word, at, support] of terms(rest)) {
         const lookups = /[a-z]/i.test(word) ? [word.toLowerCase(), `=${word}`] : [word];
         for (const term of lookups) {
             const list = index.postings.get(term);
-            if (!list || seen.has(term)) continue;
+            if (!list) continue;
+            const repeated = seen.has(term);
             seen.add(term);
+            const seed = !support && word.charCodeAt(0) >= 0x3400 && newPhraseContext(text, at, word, contexts);
             for (let j = 0; j < list.length; j += 2) {
                 const i = list[j];
                 if (eligible && !eligible.has(index.rows[i].key)) continue;
                 if (!candidates.has(i)) candidates.set(i, []);
-                candidates.get(i).push({ word, at, unique: list.length === 2, weight: list[j + 1] * (word.length >= 3 ? 1.45 : 1) });
+                candidates.get(i).push({ word, at, repeated, support, seed, unique: list.length === 2,
+                    weight: list[j + 1] * (word.length >= 3 ? 1.45 : 1) });
             }
         }
     }
     const result = new Map();
     for (const [i, hits] of candidates) {
-        const row = index.rows[i];
-        const phrase = findPhrase(row, hits, text);
-        const clues = independentClues(hits);
-        const score = clues.reduce((sum, clue) => sum + clue.weight, 0);
+        const phrase = findPhrase(index, i, hits, text);
+        // Keep every occurrence for proximity, but score each term only once.
+        const score = independentScore(hits.filter(x => !x.repeated && !x.support));
         if (phrase) {
             result.set(i, { reason: 'phrase', words: [phrase], score });
             continue;
         }
-        // Require a distinctive clue plus independent evidence in both texts.
+        // Require a distinctive combination in both texts.
         // A single rare word may resolve a shared name, but cannot trigger alone.
-        const anchors = clues.filter(x => x.unique && x.word.length >= 3).sort((a, b) => b.weight - a.weight);
-        if (!anchors.length) continue;
-        const anchor = anchors[0];
-        const other = clues.find(x => x !== anchor && Math.abs(x.at - anchor.at) <= 64
-            && x.weight > 0 && nearInEntry(row, anchor.word, x.word));
-        result.set(i, { reason: other ? 'clues' : 'partial', words: other ? [anchor.word, other.word] : [anchor.word], score });
+        const anchors = hits.filter(x => !x.support && x.word.length >= 3 && anchorText.startsWith(x.word, x.at));
+        const pair = findPair(index, i, anchors, hits, text) ?? findPair(index, i, names, hits, text, true);
+        if (pair) result.set(i, { reason: 'clues', words: pair, score });
+        else {
+            const strongest = anchors.reduce((a, b) => b.unique && (!a || b.weight > a.weight) ? b : a, null);
+            if (strongest) result.set(i, { reason: 'partial', words: [strongest.word], score });
+        }
     }
     return result;
 }
@@ -255,7 +351,7 @@ function matchMessage(index, visible, eligible) {
         }
     };
     if (!text) return hits;
-    const rest = scanNames(index, text, eligible, record);
+    const query = scanNames(index, text, eligible, record);
     for (const { i, regex } of index.patterns) {
         if (eligible && !eligible.has(index.rows[i].key)) continue;
         regex.lastIndex = 0;
@@ -263,7 +359,7 @@ function matchMessage(index, visible, eligible) {
         if (match) record(i, 'regex', [regex.toString(), match[0].slice(0, 48)].filter(Boolean));
     }
     if (FILLER.test(text)) return hits;
-    const evidence = lexicalHits(index, rest, eligible);
+    const evidence = lexicalHits(index, text, query, eligible);
     const shared = new Map();
     for (const [i, hit] of hits) {
         if (hit.reason !== 'shared' || !evidence.has(i)) continue;

@@ -79,6 +79,7 @@ dialog.popup:has(#smart-wi-modal) {
 #smart-wi-modal .swi-item details[open] { grid-column: 1 / -1; }
 #smart-wi-modal .swi-item details[open] ~ .swi-review { grid-area: auto; }
 #smart-wi-modal summary { cursor: pointer; }
+#smart-wi-modal .swi-db-count { display: inline-block; }
 #smart-wi-modal pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12em; overflow-y: auto; font: inherit; color: #e2e5ed; }
 #smart-wi-modal #swi-stats { margin-top: 14px; font-variant-numeric: tabular-nums; }
 #smart-wi-modal :is(#swi-find, #swi-other, #swi-options) { border-top: 1px solid var(--line); margin-top: 12px; }

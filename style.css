@@ -211,7 +211,7 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
 /* 5-Column Equal Segmented Tab Bar */
 #smart-wi-modal .swi-segbar {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 3px;
   padding: 3px;
   border-radius: 10px;
@@ -438,136 +438,6 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
   padding: 6px 12px;
 }
 
-/* --- Prompt Segments (shujuku AcuPromptSegments style, monochrome OLED) --- */
-#smart-wi-modal .swi-prompts-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-#smart-wi-modal .swi-prompts-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-#smart-wi-modal .swi-var-chips {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-}
-
-#smart-wi-modal .swi-var-label {
-  font-size: 11.5px;
-  color: #8e8e98;
-}
-
-#smart-wi-modal .swi-var-chip {
-  cursor: pointer;
-  padding: 2px 7px;
-  border-radius: 5px;
-  font-size: 11.5px;
-  background: #27272b;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  color: #e4e4e7;
-}
-
-#smart-wi-modal .swi-var-chip:hover {
-  background: #323238;
-  color: #ffffff;
-}
-
-#smart-wi-modal .swi-prompt-segs {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-
-#smart-wi-modal .swi-prompt-segs__add {
-  display: flex;
-  justify-content: center;
-}
-
-#smart-wi-modal .swi-prompt-segs__add-btn {
-  margin: 0;
-  width: auto;
-  padding: 5px 14px;
-  font-size: 12.5px;
-}
-
-#smart-wi-modal .swi-prompt-segs__list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-#smart-wi-modal .swi-prompt-segs__item {
-  border: 0;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
-  background: transparent;
-  padding: 0 0 12px 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-#smart-wi-modal .swi-prompt-segs__item:last-child {
-  padding-bottom: 0;
-  border-bottom: 0;
-}
-
-#smart-wi-modal .swi-prompt-segs__item.is-disabled .swi-prompt-segs__textarea {
-  opacity: 0.4;
-}
-
-#smart-wi-modal .swi-prompt-segs__item-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-#smart-wi-modal .swi-prompt-segs__index {
-  font-size: 11.5px;
-  color: #8e8e98;
-  min-width: 24px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-}
-
-#smart-wi-modal .swi-prompt-segs__enable {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 12.5px;
-  color: #d4d4d8;
-  cursor: pointer;
-}
-
-#smart-wi-modal .swi-prompt-segs__role {
-  flex: 0 1 124px;
-  min-width: 96px;
-  margin: 0;
-  padding: 3px 8px;
-  font-size: 12.5px;
-}
-
-#smart-wi-modal .swi-prompt-segs__actions {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
 #smart-wi-modal .swi-seg-act {
   margin: 0;
   width: auto;
@@ -580,23 +450,6 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
 #smart-wi-modal .swi-seg-act.disabled {
   opacity: 0.3;
   pointer-events: none;
-}
-
-#smart-wi-modal .swi-prompt-segs__textarea {
-  width: 100%;
-  box-sizing: border-box;
-  margin: 0;
-  padding: 8px 10px;
-  font-size: 12.5px;
-  line-height: 1.5;
-  resize: vertical;
-}
-
-#smart-wi-modal .swi-prompt-segs__empty {
-  padding: 14px 0;
-  text-align: center;
-  font-size: 12.5px;
-  color: #8e8e98;
 }
 
 /* --- Diagnostics Heat Radar Dashboard --- */
@@ -656,15 +509,6 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
   line-height: 1.5;
 }
 
-#smart-wi-modal .swi-diag-warn {
-  padding: 7px 10px;
-  border-radius: 7px;
-  font-size: 12px;
-  color: #fde68a;
-  background: rgba(251, 191, 36, 0.10);
-  border: 1px solid rgba(251, 191, 36, 0.22);
-}
-
 #smart-wi-modal .swi-diag-empty {
   padding: 16px 8px;
   text-align: center;
@@ -722,6 +566,14 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
   min-width: 0;
 }
 
+#smart-wi-modal .swi-evidence {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: #b5b5bf;
+  font-size: 11px;
+}
+
 #smart-wi-modal .swi-heat-meter {
   display: inline-flex;
   align-items: center;
@@ -764,6 +616,9 @@ dialog.popup:has(#smart-wi-modal) .popup-button-close:hover {
 }
 
 #smart-wi-modal .swi-diag-reason {
+  max-width: 32%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 11px;
   color: #8e8e98;
   white-space: nowrap;

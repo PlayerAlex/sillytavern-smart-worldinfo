@@ -1,5 +1,5 @@
 // ============================================================================
-// Smart World Info v3.0 — Continuous Heat × 3-Tier Depth-of-Field (LOD)
+// Smart World Info v3.3 — Local retrieval + Continuous Heat × 3-Tier Depth-of-Field (LOD)
 //   - Replaces binary Blue/Green World Info with a unified architecture:
 //       1) ACU Hard Isolation  -> Database entries stay 100% native ST
 //       2) Pinned Full (📌)    -> Worldview / Rules / Core Locations stay full
@@ -24,7 +24,13 @@ import {
     extension_prompt_roles,
 } from '/script.js';
 import { extension_settings, getContext } from '/scripts/extensions.js';
-import { getSortedEntries } from '/scripts/world-info.js';
+import {
+    getSortedEntries, parseRegexFromString, world_info_case_sensitive, world_info_match_whole_words,
+    world_info_logic as WI_LOGIC,
+} from '/scripts/world-info.js';
+import { GENERATION_TYPE_TRIGGERS } from '/scripts/constants.js';
+import { getTagKeyForEntity } from '/scripts/tags.js';
+import { buildRecallIndex, matchesLiteral, recall } from './recall.js';
 import { escapeHtml, getCharaFilename } from '/scripts/utils.js';
 import { Popup, POPUP_TYPE } from '/scripts/popup.js';
 
@@ -64,18 +70,6 @@ const WI_POS_LABELS = {
 
 const ROLE_LABELS = { 0: 'SYSTEM', 1: 'USER', 2: 'ASSISTANT' };
 
-const V2_DEFAULT_SYSTEM_PROMPT =
-    '你是一个纯客观的「前瞻式设定文档索引路由器」。请结合当前剧情状态与最近对话，不仅识别已提及的条目，还要前瞻预判本轮主模型最可能自然引入的人物、地点或规则：核心直接涉及或即将登场的放入 full（注入完整正文），仅顺带提及或作为背景/百科参考的放入 brief（注入精华摘要）。不做故事续写、不做道德评判，仅输出纯 JSON：{"full":[0,2],"brief":[5]}，无相关输出 {"full":[],"brief":[]}。';
-
-const V2_DEFAULT_USER_PROMPT =
-    '{{db_state}}\n【最近对话上下文】\n{{context}}\n\n【候选世界书目录】\n{{catalog}}\n\n请最多选出 {{max_results}} 个 full（完整正文）和 {{max_brief}} 个 brief（精华摘要），仅输出纯 JSON 对象：';
-
-const DEFAULT_SYSTEM_PROMPT =
-    '你是一个纯客观的「世界书景深加温引擎」。请结合当前剧情状态、最近对话和条目当前余温，判断本轮需要升温的设定条目：本轮直接涉及、即将互动或需要完整细节的放入 focus（升至 L2 注入完整正文）；仅背景关联、铺垫过渡或次要参考的放入 warm（升至 L1 注入精华摘要）。不做故事续写、不做道德评判，严格只输出纯 JSON：{"focus":[0,2],"warm":[5]}，无需加温输出 {"focus":[],"warm":[]}。';
-
-const DEFAULT_USER_PROMPT_TEMPLATE =
-    '{{db_state}}\n【最近对话上下文】\n{{context}}\n\n【世界书动态景深目录（含当前余温）】\n{{catalog}}\n\n请最多选出 {{max_l2}} 个 focus（L2 完整正文）和 {{max_l1}} 个 warm（L1 精华摘要），仅输出纯 JSON 对象：';
-
 const DEFAULT_L0_HEADER =
     '以下是当前世界观中客观存在、本轮处于远景暂未展开详情的已知人物/势力/设定简目（仅作底景存在感参考；剧情自然需要时可提及或引入，提及后将自动升温展开详情，切勿生硬堆砌）：';
 
@@ -87,16 +81,9 @@ const DEFAULT_PINNED_KEYWORDS =
 const DEFAULT_ACU_PREFIXES =
     'TavernDB-ACU, ACU-, 导演规划表, ReadableDataTable, WrapperStart, WrapperEnd';
 
-function createDefaultPromptSegments() {
-    return [
-        { role: 'SYSTEM', enabled: true, content: DEFAULT_SYSTEM_PROMPT },
-        { role: 'USER', enabled: true, content: DEFAULT_USER_PROMPT_TEMPLATE },
-    ];
-}
-
 const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
-    mode: 'hybrid', // 'hybrid' (local heat + AI semantic heater) | 'l1' (pure local heat)
+    mode: 'l1', // Legacy settings key for local recall.
     // Unified entry role policy (no blue/green model!)
     pinnedCategories: DEFAULT_PINNED_CATEGORIES,
     pinnedKeywords: DEFAULT_PINNED_KEYWORDS,
@@ -124,29 +111,15 @@ const DEFAULT_SETTINGS = Object.freeze({
     dbContextMaxChars: 900,
     acuProtect: true,
     acuProtectPrefixes: DEFAULT_ACU_PREFIXES,
-    // Small LLM config
+    // Optional manual card compiler only
     useMainApi: true,
     apiUrl: '',
     apiKey: '',
     model: '',
     disableThinking: true,
-    temperature: 0.1,
-    maxTokens: 512,
-    timeoutMs: 6500,
-    promptSegments: null,
     characterOverrides: {},
 });
 
-const WI_LOGIC = {
-    AND_ANY: 0,
-    NOT_ALL: 1,
-    NOT_ANY: 2,
-    AND_ALL: 3,
-};
-
-const RECENCY_WEIGHTS = [1.0, 0.78, 0.58, 0.42, 0.30, 0.22];
-const MAX_CATALOG_ITEMS = 120;
-const L2_CACHE_TTL_MS = 120_000;
 const MAX_HEAT_HISTORY_TURNS = 24;
 
 /**
@@ -155,14 +128,9 @@ const MAX_HEAT_HISTORY_TURNS = 24;
  */
 const chatHeatHistory = new Map();
 
-/** @type {Map<string, { ts: number, focusKeys: string[], warmKeys: string[], elapsedMs: number, model: string }>} */
-const aiHeatCache = new Map();
-
-/** @type {{ sig: string, graph: { neighbors: Map<string, Array<{key: string, weight: number}>>, inDegree: Map<string, number>, edgeCount: number } } | null} */
-let cachedLoreGraph = null;
-
-/** @type {{ plan: any, ts: number } | null} */
-let pendingInterceptorPlan = null;
+// Only the current set of dynamic entries is indexed. No chat text is cached here.
+let cachedRecall = null;
+let pendingScan = null;
 
 /** @type {object | null} */
 let lastDiagnostics = null;
@@ -177,7 +145,6 @@ let activePopupRoot = null;
 let activeTab = 'strategy';
 let cardsSearchQuery = '';
 let cardsFilterMode = 'all'; // 'all' | 'pinned' | 'dynamic' | 'uncompiled'
-let promptsDirty = false;
 
 /** Live module-level compilation progress state (survives tab switches & modal close/reopen) */
 const compileState = {
@@ -204,34 +171,6 @@ const compileState = {
 // Settings, Pins & Cross-Device Card Store
 // ============================================================================
 
-function normalizePromptSegments(rawSegments, fallbackSys, fallbackUser) {
-    if (Array.isArray(rawSegments) && rawSegments.length > 0) {
-        return rawSegments.map((seg) => {
-            const r = String(seg?.role || 'USER').toUpperCase();
-            const role = (r === 'SYSTEM' || r === 'ASSISTANT') ? r : 'USER';
-            return {
-                role,
-                enabled: seg?.enabled !== false,
-                content: String(seg?.content ?? ''),
-            };
-        });
-    }
-    const sys = String(fallbackSys || '').trim() || DEFAULT_SYSTEM_PROMPT;
-    const usr = String(fallbackUser || '').trim() || DEFAULT_USER_PROMPT_TEMPLATE;
-    return [
-        { role: 'SYSTEM', enabled: true, content: sys },
-        { role: 'USER', enabled: true, content: usr },
-    ];
-}
-
-function isExactV2DefaultPrompts(segs) {
-    if (!Array.isArray(segs) || segs.length !== 2) return false;
-    return segs[0]?.role === 'SYSTEM'
-        && segs[0]?.content?.trim() === V2_DEFAULT_SYSTEM_PROMPT
-        && segs[1]?.role === 'USER'
-        && segs[1]?.content?.trim() === V2_DEFAULT_USER_PROMPT;
-}
-
 function getSettings() {
     if (!extension_settings[SETTINGS_KEY] && extension_settings[LEGACY_SETTINGS_KEY]) {
         extension_settings[SETTINGS_KEY] = { ...extension_settings[LEGACY_SETTINGS_KEY] };
@@ -239,7 +178,6 @@ function getSettings() {
     if (!extension_settings[SETTINGS_KEY] || typeof extension_settings[SETTINGS_KEY] !== 'object') {
         extension_settings[SETTINGS_KEY] = {
             ...DEFAULT_SETTINGS,
-            promptSegments: createDefaultPromptSegments(),
             characterOverrides: {},
         };
     }
@@ -270,23 +208,11 @@ function getSettings() {
     if (s.l0Header === undefined && s.greenIndexHeader !== undefined) {
         s.l0Header = s.greenIndexHeader;
     }
-    if (s.mode === 'ai_only') {
-        s.mode = 'hybrid';
-    }
-
+    // The old prompts and compiler settings may be user-edited. Leave them intact.
+    s.mode = 'l1';
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
-        if (s[k] === undefined || (k === 'promptSegments' && !Array.isArray(s[k]))) {
-            if (k === 'characterOverrides') s[k] = {};
-            else if (k === 'promptSegments') s[k] = normalizePromptSegments(null, s.systemPrompt, s.userPromptTemplate);
-            else s[k] = v;
-        }
+        if (s[k] === undefined) s[k] = k === 'characterOverrides' ? {} : v;
     }
-
-    // Upgrade untouched v2 default prompts smoothly to v3 Heat prompt (never overwrite user edits!)
-    if (isExactV2DefaultPrompts(s.promptSegments)) {
-        s.promptSegments = createDefaultPromptSegments();
-    }
-
     if (!s.characterOverrides || typeof s.characterOverrides !== 'object') {
         s.characterOverrides = {};
     }
@@ -333,19 +259,18 @@ function resolveEffectiveMode() {
     const s = getSettings();
     const charKey = getCurrentCharKey();
     const rawOverride = (charKey && s.characterOverrides[charKey]) || 'inherit';
-    const override = rawOverride === 'ai_only' ? 'hybrid' : rawOverride;
+    const override = ['hybrid', 'ai_only'].includes(rawOverride) ? 'l1' : rawOverride;
 
     if (override === 'off') {
         return { active: false, mode: 'legacy', isOverride: true, override, charKey };
     }
-    if (override === 'l1' || override === 'hybrid') {
+    if (override === 'l1') {
         return { active: true, mode: override, isOverride: true, override, charKey };
     }
     if (!s.enabled) {
         return { active: false, mode: 'legacy', isOverride: false, override: 'inherit', charKey };
     }
-    const mode = s.mode === 'l1' ? 'l1' : 'hybrid';
-    return { active: true, mode, isOverride: false, override: 'inherit', charKey };
+    return { active: true, mode: 'l1', isOverride: false, override: 'inherit', charKey };
 }
 
 function parseTokenList(raw, fallback) {
@@ -359,9 +284,8 @@ function stripHtmlComments(str) {
     return String(str || '').replace(/<!--[\s\S]*?-->/g, '').trim();
 }
 
-function isAcuPrefixEntry(entry) {
+function isAcuPrefixEntry(entry, s = getSettings()) {
     if (!entry) return false;
-    const s = getSettings();
     if (!s.acuProtect) return false;
     const clean = stripHtmlComments(entry.comment).toLowerCase();
     if (!clean) return false;
@@ -429,11 +353,10 @@ function getEntryContentHash(entry) {
 
 function resolveEntryCardMeta(entry, s) {
     const entryKey = getEntryKey(entry);
-    const hash = getEntryContentHash(entry);
     const cards = getCardsStore();
     const cached = cards[entryKey];
 
-    if (cached && cached.card && (cached.source === 'manual' || cached.hash === hash)) {
+    if (cached && cached.card && (cached.source === 'manual' || cached.hash === getEntryContentHash(entry))) {
         return {
             category: cached.category || '',
             card: cached.card,
@@ -494,7 +417,7 @@ function isVirtualAuxEntry(entry) {
 
 function resolveEntryRole(entry, s = getSettings()) {
     if (!entry || entry.disable == true || isVirtualAuxEntry(entry)) return { role: 'disabled', reason: 'disabled', manual: null };
-    if (isAcuPrefixEntry(entry)) return { role: 'acu', reason: 'acu_prefix', manual: null };
+    if (isAcuPrefixEntry(entry, s)) return { role: 'acu', reason: 'acu_prefix', manual: null };
 
     const key = getEntryKey(entry);
     const pins = getPinsStore();
@@ -513,10 +436,12 @@ function resolveEntryRole(entry, s = getSettings()) {
     }
 
     // 4. Compiled/manual category matches pinnedCategories (default: 世界观, 规则, 地点, 系统)
-    const cardMeta = resolveEntryCardMeta(entry, s);
-    const pinnedCats = parseTokenList(s.pinnedCategories, DEFAULT_PINNED_CATEGORIES);
-    if (cardMeta.category && pinnedCats.some((c) => cardMeta.category.toLowerCase().includes(c))) {
-        return { role: 'pinned', reason: `cat:${cardMeta.category}`, manual: null };
+    if (getCardsStore()[key]?.category) {
+        const category = resolveEntryCardMeta(entry, s).category;
+        const pinnedCats = parseTokenList(s.pinnedCategories, DEFAULT_PINNED_CATEGORIES);
+        if (category && pinnedCats.some(c => category.toLowerCase().includes(c))) {
+            return { role: 'pinned', reason: `cat:${category}`, manual: null };
+        }
     }
 
     // 5. Title matches pinnedKeywords (worldview / rules / core locations / system / style)
@@ -555,13 +480,16 @@ function passesRuntimeFilters(entry, globalScanData, timedEffects) {
         }
     }
 
-    if (timedEffects) {
-        try {
-            if (timedEffects.isEffectActive('delay', entry)) return false;
-            if (timedEffects.isEffectActive('cooldown', entry)) return false;
-        } catch { /* ignore */ }
+    if (entry.characterFilter?.tags?.length) {
+        const tagKey = getTagKeyForEntity(this_chid);
+        const tags = tagKey && getContext().tagMap?.[tagKey];
+        if (Array.isArray(tags)) {
+            const included = entry.characterFilter.tags.some(tag => tags.includes(tag));
+            if (entry.characterFilter.isExclude ? included : !included) return false;
+        }
     }
-
+    if (timedEffects?.isEffectActive('delay', entry)) return false;
+    if (timedEffects?.isEffectActive('cooldown', entry) && !timedEffects.isEffectActive('sticky', entry)) return false;
     return true;
 }
 
@@ -795,145 +723,6 @@ async function callSmallLLM(s, { messages, temperature = 0.1, maxTokens = 512, t
     }
 }
 
-/**
- * Parse AI semantic heat targets:
- *   Supports v3 {"focus":[...],"warm":[...]}, v2 {"full":[...],"brief":[...]}, and plain [0, 2].
- */
-function extractHeatTargetsFromReply(rawText, catalogLength, maxFocus, maxWarm) {
-    if (!rawText || typeof rawText !== 'string') {
-        return { parsed: false, focusIndices: [], warmIndices: [] };
-    }
-    const cleaned = stripReasoningAndFences(rawText);
-
-    const collectValid = (arr, limit, excludeSet = null) => {
-        const seen = new Set();
-        const out = [];
-        if (!Array.isArray(arr) || limit <= 0) return out;
-        for (const item of arr) {
-            const n = typeof item === 'number' ? item : parseInt(String(item).trim(), 10);
-            if (Number.isInteger(n) && n >= 0 && n < catalogLength && !seen.has(n) && (!excludeSet || !excludeSet.has(n))) {
-                seen.add(n);
-                out.push(n);
-                if (out.length >= limit) break;
-            }
-        }
-        return out;
-    };
-
-    const interpret = (obj) => {
-        if (Array.isArray(obj)) {
-            return { parsed: true, focusIndices: collectValid(obj, maxFocus), warmIndices: [] };
-        }
-        if (obj && typeof obj === 'object') {
-            if (Array.isArray(obj.focus) || Array.isArray(obj.warm)) {
-                const focusIndices = collectValid(obj.focus || [], maxFocus);
-                const warmIndices = collectValid(obj.warm || [], maxWarm, new Set(focusIndices));
-                return { parsed: true, focusIndices, warmIndices };
-            }
-            if (Array.isArray(obj.full) || Array.isArray(obj.brief)) {
-                const focusIndices = collectValid(obj.full || [], maxFocus);
-                const warmIndices = collectValid(obj.brief || [], maxWarm, new Set(focusIndices));
-                return { parsed: true, focusIndices, warmIndices };
-            }
-            const arr = obj.ids || obj.indices || obj.selected || obj.entries || obj.result;
-            if (Array.isArray(arr)) {
-                return { parsed: true, focusIndices: collectValid(arr, maxFocus), warmIndices: [] };
-            }
-        }
-        return null;
-    };
-
-    try {
-        const p = interpret(JSON.parse(cleaned));
-        if (p) return p;
-    } catch { /* continue */ }
-
-    const objMatch = cleaned.match(/\{[\s\S]*\}/);
-    if (objMatch) {
-        try {
-            const p = interpret(JSON.parse(objMatch[0]));
-            if (p) return p;
-        } catch { /* continue */ }
-    }
-
-    const arrMatch = cleaned.match(/\[[\s\d,"'-]*\]/);
-    if (arrMatch) {
-        try {
-            const p = interpret(JSON.parse(arrMatch[0]));
-            if (p) return p;
-        } catch { /* continue */ }
-    }
-
-    return { parsed: false, focusIndices: [], warmIndices: [] };
-}
-
-// ============================================================================
-// Local 1-Hop Relationship Graph (Used for Heat Radiation & L0 Centrality)
-// ============================================================================
-
-function buildLoreGraph(dynamicEntries) {
-    const sig = simpleHash(dynamicEntries.map((e) => `${getEntryKey(e)}:${String(e.content || '').length}`).join('|'));
-    if (cachedLoreGraph && cachedLoreGraph.sig === sig) {
-        return cachedLoreGraph.graph;
-    }
-
-    const neighbors = new Map();
-    const inDegree = new Map();
-    let edgeCount = 0;
-
-    const nodes = dynamicEntries.map((entry) => {
-        const key = getEntryKey(entry);
-        neighbors.set(key, []);
-        inDegree.set(key, 0);
-        const title = extractCleanTitle(getEntryTitle(entry));
-        const literalKeys = (Array.isArray(entry.key) ? entry.key : [])
-            .map((k) => String(k || '').trim())
-            .filter((k) => k.length >= 2 && k.length <= 16 && !k.startsWith('/') && k !== title)
-            .slice(0, 4);
-        return {
-            key,
-            titleLower: title.toLowerCase(),
-            keysLower: literalKeys.map((k) => k.toLowerCase()),
-            contentLower: String(entry.content || '').toLowerCase(),
-        };
-    });
-
-    const adjWeight = new Map();
-    const addEdge = (a, b, w) => {
-        if (a === b) return;
-        const pair = a < b ? `${a}||${b}` : `${b}||${a}`;
-        if (w > (adjWeight.get(pair) || 0)) adjWeight.set(pair, w);
-    };
-
-    for (let i = 0; i < nodes.length; i++) {
-        const src = nodes[i];
-        if (!src.contentLower) continue;
-        for (let j = 0; j < nodes.length; j++) {
-            if (i === j) continue;
-            const dst = nodes[j];
-            let weight = 0;
-            if (dst.titleLower.length >= 2 && src.contentLower.includes(dst.titleLower)) weight = 2.0;
-            else if (dst.keysLower.some((k) => src.contentLower.includes(k))) weight = 1.0;
-            if (weight > 0) {
-                inDegree.set(dst.key, (inDegree.get(dst.key) || 0) + 1);
-                addEdge(src.key, dst.key, weight);
-            }
-        }
-    }
-
-    for (const [pair, weight] of adjWeight.entries()) {
-        const [a, b] = pair.split('||');
-        neighbors.get(a)?.push({ key: b, weight });
-        neighbors.get(b)?.push({ key: a, weight });
-        edgeCount++;
-    }
-    for (const arr of neighbors.values()) arr.sort((x, y) => y.weight - x.weight);
-
-    const graph = { neighbors, inDegree, edgeCount };
-    cachedLoreGraph = { sig, graph };
-    return graph;
-}
-
 // ============================================================================
 // Read-Only Database State Extractor (100% Non-Intrusive)
 // ============================================================================
@@ -985,7 +774,7 @@ function extractReadOnlyDatabaseContext(sortedEntries, maxChars = 900) {
 function collectRecentMessages(chatMessages, depth) {
     const safeDepth = Math.max(1, Math.min(12, Number(depth) || 4));
     const ctx = getContext();
-    const sourceArr = (Array.isArray(chatMessages) && chatMessages.length > 0 && typeof chatMessages[0] === 'object')
+    const sourceArr = Array.isArray(chatMessages)
         ? chatMessages
         : (Array.isArray(ctx?.chat) ? ctx.chat : []);
 
@@ -1003,103 +792,59 @@ function collectRecentMessages(chatMessages, depth) {
 
     return {
         newestFirst: liveMsgs,
-        chronological: [...liveMsgs].reverse(),
         turnIndex: nonSystemCount,
     };
 }
 
-function matchKey(haystack, rawKey, caseSensitive = false) {
-    let key = String(rawKey || '');
-    try { key = substituteParams(key); } catch { /* ignore */ }
-    key = key.trim();
-    if (!key || !haystack) return false;
-    const regexMatch = key.match(/^\/(.+)\/([gimsuy]*)$/);
-    if (regexMatch) {
-        try { return new RegExp(regexMatch[1], regexMatch[2]).test(haystack); } catch { /* fall through */ }
-    }
-    return caseSensitive ? haystack.includes(key) : haystack.toLowerCase().includes(key.toLowerCase());
+function expandKey(raw) {
+    const key = String(raw || '').trim();
+    return key.includes('{{') || key.includes('<') ? String(substituteParams(key) || '').trim() : key;
+}
+
+function getRecallIndex(entries) {
+    const cards = getCardsStore();
+    const documents = entries.map(entry => {
+        const key = getEntryKey(entry);
+        const manual = cards[key]?.source === 'manual' ? cards[key] : null;
+        const title = extractCleanTitle(stripHtmlComments(entry.comment)
+            .replace(/^(?:【[^】]{1,8}】|\[[^\]]{1,8}\]|(?:人物|角色|物品|势力|事件)\s*[:：])\s*(?=\S)/, ''));
+        return {
+            key, title,
+            keys: (entry.key || []).map(expandKey).filter(Boolean),
+            description: manual ? `${manual.card || ''}\n${manual.brief || ''}` : parseAcuSkillMeta(entry.comment)?.description,
+            content: String(entry.content || ''),
+            sensitive: entry.caseSensitive ?? world_info_case_sensitive,
+            whole: entry.matchWholeWords ?? (world_info_match_whole_words || undefined),
+        };
+    });
+    // Compare the source fields, not just content length. ST returns fresh clones on each scan.
+    const unchanged = cachedRecall?.documents.length === documents.length && documents.every((doc, i) => {
+        const prev = cachedRecall.documents[i];
+        return doc.key === prev.key && doc.title === prev.title && doc.content === prev.content
+            && doc.description === prev.description && doc.sensitive === prev.sensitive && doc.whole === prev.whole
+            && doc.keys.length === prev.keys.length && doc.keys.every((key, j) => key === prev.keys[j]);
+    });
+    if (!unchanged) cachedRecall = { documents, index: buildRecallIndex(documents, parseRegexFromString) };
+    return cachedRecall.index;
 }
 
 function checkSecondaryKeys(combinedText, entry) {
     const hasSecondary = Boolean(entry.selective && Array.isArray(entry.keysecondary) && entry.keysecondary.length);
-    if (!hasSecondary) return { passed: true, bonus: 0 };
-
-    const logic = entry.selectiveLogic ?? WI_LOGIC.AND_ANY;
-    let matchedCount = 0;
-    let totalValid = 0;
-    for (const sk of entry.keysecondary) {
-        const s = String(sk || '').trim();
-        if (!s) continue;
-        totalValid++;
-        if (matchKey(combinedText, s, Boolean(entry.caseSensitive))) matchedCount++;
-    }
-    if (totalValid === 0) return { passed: true, bonus: 0 };
-
-    switch (logic) {
-        case WI_LOGIC.AND_ANY: return matchedCount > 0 ? { passed: true, bonus: 10 } : { passed: false, bonus: 0 };
-        case WI_LOGIC.AND_ALL: return matchedCount === totalValid ? { passed: true, bonus: 14 } : { passed: false, bonus: 0 };
-        case WI_LOGIC.NOT_ANY: return matchedCount === 0 ? { passed: true, bonus: 0 } : { passed: false, bonus: 0 };
-        case WI_LOGIC.NOT_ALL: return matchedCount < totalValid ? { passed: true, bonus: 0 } : { passed: false, bonus: 0 };
-        default: return { passed: true, bonus: 0 };
-    }
-}
-
-function computeLocalHeat(entry, newestFirst, combinedText) {
-    let heat = 0;
-    let newestHitIdx = 99;
-    const matchedKeys = [];
-
-    const cleanTitle = extractCleanTitle(entry.comment);
-    if (cleanTitle) {
-        for (let i = 0; i < newestFirst.length; i++) {
-            const w = RECENCY_WEIGHTS[i] ?? 0.18;
-            if (matchKey(newestFirst[i].text, cleanTitle, Boolean(entry.caseSensitive))) {
-                heat += Math.round(86 * w);
-                newestHitIdx = Math.min(newestHitIdx, i);
-                matchedKeys.push(`标题:${cleanTitle}`);
-                break;
-            }
-        }
-    }
-
-    if (Array.isArray(entry.key) && entry.key.length > 0) {
-        let keyMatches = 0;
-        for (const rawKey of entry.key) {
-            const kStr = String(rawKey || '').trim();
-            if (!kStr) continue;
-            for (let i = 0; i < newestFirst.length; i++) {
-                const w = RECENCY_WEIGHTS[i] ?? 0.18;
-                if (matchKey(newestFirst[i].text, kStr, Boolean(entry.caseSensitive))) {
-                    const base = kStr.length >= 4 ? 80 : 74;
-                    const delta = keyMatches === 0
-                        ? Math.round(base * w)
-                        : Math.round(16 * w);
-                    heat = keyMatches === 0 ? Math.max(heat, delta) : heat + delta;
-                    newestHitIdx = Math.min(newestHitIdx, i);
-                    keyMatches++;
-                    if (matchedKeys.length < 3) matchedKeys.push(kStr);
-                    break;
-                }
-            }
-        }
-    }
-
-    if (heat > 0) {
-        const sec = checkSecondaryKeys(combinedText, entry);
-        if (!sec.passed) {
-            heat = 0;
-            matchedKeys.length = 0;
-            newestHitIdx = 99;
-        } else {
-            heat += sec.bonus;
-        }
-    }
-
-    return {
-        localHeat: Math.min(98, Math.max(0, Math.round(heat))),
-        newestHitIdx,
-        matchedKeys,
+    if (!hasSecondary) return true;
+    const keys = entry.keysecondary.map(expandKey).filter(Boolean);
+    if (!keys.length) return true;
+    const match = key => {
+        const regex = parseRegexFromString(key);
+        if (regex) return regex.test(combinedText);
+        return matchesLiteral(combinedText, key, entry.caseSensitive ?? world_info_case_sensitive,
+            entry.matchWholeWords ?? world_info_match_whole_words);
     };
+    switch (entry.selectiveLogic ?? WI_LOGIC.AND_ANY) {
+        case WI_LOGIC.NOT_ANY: return !keys.some(match);
+        case WI_LOGIC.NOT_ALL: return !keys.every(match);
+        case WI_LOGIC.AND_ALL: return keys.every(match);
+        default: return keys.some(match);
+    }
 }
 
 function getChatHistoryMap(chatId) {
@@ -1152,16 +897,6 @@ function commitHeatSnapshot(chatId, turnIndex, heatStates) {
     while (history.size > MAX_HEAT_HISTORY_TURNS) {
         const oldestKey = Math.min(...history.keys());
         history.delete(oldestKey);
-    }
-}
-
-function pruneAiHeatCache() {
-    const now = Date.now();
-    for (const [k, v] of aiHeatCache.entries()) {
-        if (now - v.ts > L2_CACHE_TTL_MS) aiHeatCache.delete(k);
-    }
-    while (aiHeatCache.size > 40) {
-        aiHeatCache.delete(aiHeatCache.keys().next().value);
     }
 }
 
@@ -1387,23 +1122,24 @@ function clearAuxExtensionPrompts() {
 // Core Continuous Heat × 3-Tier LOD Planner
 // ============================================================================
 
-async function runHeatLODPlan({
+function runHeatLODPlan({
     sortedEntries = [],
-    chat = [],
+    recent = null,
     isDryRun = false,
-    globalScanData = {},
+    globalScanData = { trigger: 'normal' },
     timedEffects = null,
-    forceAi = false,
-    bypassCache = false,
     testMode = false,
 } = {}) {
     const t0 = performance.now();
     const s = getSettings();
     const eff = resolveEffectiveMode();
-
+    const { newestFirst, turnIndex } = recent || collectRecentMessages(null, s.contextDepth);
+    const combinedText = newestFirst.map(m => m.text).join('\n');
+    const dynamicKeySet = new Set();
     const acuEntries = [];
     const pinnedEntries = [];
     const dynamicEntries = [];
+    const corpus = [];
     const pinReasonByKey = new Map();
 
     for (const entry of sortedEntries) {
@@ -1417,14 +1153,17 @@ async function runHeatLODPlan({
                 pinReasonByKey.set(getEntryKey(entry), info.reason);
             }
         } else if (info.role === 'dynamic') {
+            // Keep document frequencies and the index stable when a turn changes eligibility.
+            corpus.push(entry);
             if (passesRuntimeFilters(entry, globalScanData, timedEffects)) {
-                dynamicEntries.push(entry);
+                dynamicKeySet.add(getEntryKey(entry));
+                // Every evidence source, even decay and L0, obeys the secondary key rules.
+                if (checkSecondaryKeys(combinedText, entry)) dynamicEntries.push(entry);
             }
         }
     }
 
     const pinnedKeySet = new Set(pinnedEntries.map((e) => getEntryKey(e)));
-    const dynamicKeySet = new Set(dynamicEntries.map((e) => getEntryKey(e)));
 
     if (!eff.active) {
         return {
@@ -1448,23 +1187,17 @@ async function runHeatLODPlan({
         };
     }
 
-    const graph = buildLoreGraph(dynamicEntries);
-    const dbState = (s.useDatabaseContext !== false)
-        ? extractReadOnlyDatabaseContext(sortedEntries, s.dbContextMaxChars)
-        : '';
-    const dbStateLower = dbState.toLowerCase();
-
+    const index = getRecallIndex(corpus);
+    const graph = index.graph;
+    const dbState = s.useDatabaseContext !== false
+        ? extractReadOnlyDatabaseContext(sortedEntries, s.dbContextMaxChars) : '';
     const chatId = getCurrentChatId() || '__default__';
-    const { newestFirst, chronological, turnIndex } = collectRecentMessages(chat, s.contextDepth);
 
     const maxL2 = Math.max(0, Math.min(30, Number(s.maxL2 ?? 6)));
     const maxL1 = Math.max(0, Math.min(20, Number(s.maxL1 ?? 5)));
-    const maxL0 = Math.max(0, Math.min(200, Number(s.maxL0 ?? 35)));
     const l2Threshold = Math.max(40, Math.min(95, Number(s.l2Threshold ?? 70)));
     const l1Threshold = Math.max(5, Math.min(l2Threshold - 5, Number(s.l1Threshold ?? 30)));
     const heatDecay = Math.max(0.2, Math.min(0.92, Number(s.heatDecay ?? 0.65)));
-    const briefMaxChars = Math.max(80, Math.min(300, Number(s.l1BriefChars ?? 160)));
-
     if (dynamicEntries.length === 0 || newestFirst.length === 0) {
         const emptyPlan = {
             active: true,
@@ -1493,10 +1226,7 @@ async function runHeatLODPlan({
             acuCount: acuEntries.length,
             pinnedCount: pinnedEntries.length,
             dynamicCount: dynamicEntries.length,
-            aiUsed: false,
-            aiCached: false,
-            fallbackUsed: false,
-            fallbackReason: dynamicEntries.length === 0 ? '当前所有条目均为常驻全段或数据库透传，无需动态调度' : '暂无对话上下文',
+            note: dynamicEntries.length === 0 ? '没有符合本轮条件的动态条目' : '暂无对话上下文',
             elapsedMs: Math.round(performance.now() - t0),
             isDryRun,
             testMode,
@@ -1509,245 +1239,49 @@ async function runHeatLODPlan({
         return emptyPlan;
     }
 
-    // Step 1: Initialize each dynamic entry with decayed prior heat + L1 local match + DB state warmth
     const { map: priorHeatMap } = getDecayedPriorHeatMap(chatId, turnIndex, heatDecay);
-    const combinedText = newestFirst.map((m) => m.text).join('\n');
-
+    const eligible = new Set(dynamicEntries.map(getEntryKey));
+    const { hits, present } = recall(index, newestFirst, dbState, eligible);
     const stateByKey = new Map();
-    const heatStates = [];
-
-    for (const entry of dynamicEntries) {
+    const heatStates = dynamicEntries.map(entry => {
         const entryKey = getEntryKey(entry);
-        const prior = priorHeatMap.get(entryKey);
-        const decayedHeat = prior ? prior.heat : 0;
-
-        const { localHeat, newestHitIdx, matchedKeys } = computeLocalHeat(entry, newestFirst, combinedText);
-        const cleanTitleLower = extractCleanTitle(getEntryTitle(entry)).toLowerCase();
-        const dbMentioned = Boolean(dbStateLower && cleanTitleLower.length >= 2 && dbStateLower.includes(cleanTitleLower));
-        const dbHeat = dbMentioned ? 42 : 0;
-
-        let heat = decayedHeat;
-        let reason = decayedHeat > 0 ? 'decay' : 'idle';
-
-        if (dbHeat > heat) {
-            heat = dbHeat;
-            reason = 'db_state';
-        }
-        if (localHeat > heat) {
-            heat = localHeat;
-            reason = 'local';
-        } else if (newestHitIdx <= 1 && localHeat >= 45 && decayedHeat >= l1Threshold) {
-            // Only reinforce warmth when echoed in the newest turn (i=0 user or i=1 latest AI),
-            // never re-heat from stale older messages (i>=2) so untouched entries fade monotonically.
-            heat = Math.min(96, Math.max(heat, Math.round(decayedHeat * 0.35 + localHeat)));
-            reason = 'local';
-        }
-
+        const hit = hits.get(entryKey);
+        const localHeat = hit?.heat || 0;
+        const decayedHeat = priorHeatMap.get(entryKey)?.heat || 0;
+        const dbMentioned = present.has(entryKey);
+        const dbHeat = dbMentioned ? Math.min(l2Threshold - 1, 42) : 0;
+        const heat = Math.max(decayedHeat, localHeat, dbHeat);
+        const reason = !heat ? 'idle' : heat === localHeat ? hit.reason : heat === dbHeat ? 'db_state' : 'decay';
         const st = {
-            entry,
-            entryKey,
-            decayedHeat,
-            localHeat,
-            newestHitIdx,
-            matchedKeys,
-            dbMentioned,
-            heat: Math.min(100, Math.max(0, Math.round(heat))),
-            reason,
-            via: '',
-            tier: 'L0',
-            inDegree: graph.inDegree.get(entryKey) || 0,
+            entry, entryKey, localHeat, decayedHeat, dbMentioned, heat, reason,
+            matchedKeys: hit?.matchedKeys || [],
+            depth: hit?.depth || 0,
+            via: '', tier: 'L0', inDegree: graph.inDegree.get(entryKey) || 0,
         };
         stateByKey.set(entryKey, st);
-        heatStates.push(st);
-    }
+        return st;
+    });
 
-    // Step 2: Optional AI Semantic Heater (hybrid mode)
-    let aiUsed = false;
-    let aiCached = false;
-    let fallbackUsed = false;
-    let fallbackReason = '';
-    let rawReply = '';
-    let dryRunSkippedAi = false;
-    const aiModel = String(s.model || '').trim();
-    const wantsAi = eff.mode === 'hybrid';
-
-    if (wantsAi) {
-        if (!aiModel) {
-            fallbackUsed = true;
-            fallbackReason = '未填写小模型名称（请在「模型」页配置），已使用纯本地热度引擎';
-        } else {
-            let catalogPool = heatStates;
-            if (heatStates.length > MAX_CATALOG_ITEMS) {
-                const warmSeeds = heatStates.filter((x) => x.heat >= l1Threshold).slice(0, 20);
-                const hopSet = new Set();
-                for (const seed of warmSeeds) {
-                    for (const n of (graph.neighbors.get(seed.entryKey) || [])) hopSet.add(n.key);
-                }
-                catalogPool = [...heatStates]
-                    .sort((a, b) => {
-                        const aP = a.heat * 10 + (hopSet.has(a.entryKey) ? 180 : 0) + a.inDegree * 5;
-                        const bP = b.heat * 10 + (hopSet.has(b.entryKey) ? 180 : 0) + b.inDegree * 5;
-                        return bP - aP;
-                    })
-                    .slice(0, MAX_CATALOG_ITEMS);
-            }
-
-            const catalog = catalogPool.map((st) => {
-                const meta = resolveEntryCardMeta(st.entry, s);
-                return {
-                    entryKey: st.entryKey,
-                    category: meta.category,
-                    title: getEntryTitle(st.entry),
-                    keys: Array.isArray(st.entry.key) ? st.entry.key.slice(0, 5) : [],
-                    summary: meta.card || compactSummary(st.entry.content, s.l0CardChars),
-                    decayedHeat: st.decayedHeat,
-                    chars: String(st.entry.content || '').length,
-                };
-            });
-
-            const catalogText = catalog.map((item, idx) => {
-                const cat = item.category ? `[${item.category.slice(0, 8)}] ` : '';
-                const heatTag = item.decayedHeat >= 15 ? ` (余温${item.decayedHeat}°)` : '';
-                const keys = item.keys.length ? ` | 词:${item.keys.join(',')}` : '';
-                const sum = item.summary ? ` | 简:${item.summary.replace(/\s+/g, ' ').slice(0, 140)}` : '';
-                const sz = item.chars >= 1500 ? ` (${Math.round(item.chars / 100) / 10}k字)` : '';
-                return `[${idx}] ${cat}${item.title.slice(0, 48)}${heatTag}${sz}${keys}${sum}`;
-            }).join('\n');
-
-            const contextText = chronological
-                .map((m) => `[${m.role === 'user' ? '用户' : '角色'}] ${m.text.replace(/\s+/g, ' ').slice(0, 500)}`)
-                .join('\n');
-
-            const dbBlock = dbState ? `【当前数据库剧情状态（只读）】\n${dbState}\n` : '';
-            const renderVars = (str) => String(str || '')
-                .replace(/\{\{\s*db_state\s*\}\}/g, dbBlock)
-                .replace(/\{\{\s*catalog\s*\}\}/g, catalogText)
-                .replace(/\{\{\s*context\s*\}\}/g, contextText)
-                .replace(/\{\{\s*(?:max_l2|max_results)\s*\}\}/g, String(maxL2))
-                .replace(/\{\{\s*(?:max_l1|max_brief)\s*\}\}/g, String(maxL1));
-
-            const activeSegs = normalizePromptSegments(s.promptSegments, null, null)
-                .filter((seg) => seg.enabled !== false && seg.content.trim().length > 0);
-
-            let explicitDb = false;
-            const messages = [];
-            for (const seg of activeSegs) {
-                if (/\{\{\s*db_state\s*\}\}/.test(seg.content)) explicitDb = true;
-                const content = renderVars(seg.content).trim();
-                if (!content) continue;
-                const rl = seg.role.toLowerCase();
-                messages.push({ role: (rl === 'system' || rl === 'assistant') ? rl : 'user', content });
-            }
-            if (messages.length === 0) {
-                messages.push({ role: 'system', content: renderVars(DEFAULT_SYSTEM_PROMPT) });
-                messages.push({ role: 'user', content: renderVars(DEFAULT_USER_PROMPT_TEMPLATE).trim() });
-                explicitDb = true;
-            }
-            if (dbState && !explicitDb) {
-                const firstUser = messages.find((m) => m.role === 'user');
-                if (firstUser) firstUser.content = `${dbBlock}\n${firstUser.content}`;
-            }
-
-            pruneAiHeatCache();
-            const cacheKey = simpleHash(JSON.stringify([
-                chatId, aiModel, s.useMainApi ? 'main' : s.apiUrl,
-                s.disableThinking !== false, messages, maxL2, maxL1,
-            ]));
-
-            let focusKeys = [];
-            let warmKeys = [];
-            const cachedHit = (!bypassCache && !testMode) ? aiHeatCache.get(cacheKey) : null;
-
-            if (cachedHit) {
-                aiUsed = true;
-                aiCached = true;
-                focusKeys = cachedHit.focusKeys;
-                warmKeys = cachedHit.warmKeys;
-            } else if (isDryRun && !forceAi) {
-                dryRunSkippedAi = true;
-            } else {
-                const res = await callSmallLLM(s, {
-                    messages,
-                    temperature: s.temperature,
-                    maxTokens: s.maxTokens,
-                    timeoutMs: s.timeoutMs,
-                });
-                if (!res.ok) {
-                    fallbackUsed = true;
-                    fallbackReason = res.reason || 'AI 加温失败，已回退纯本地热度';
-                } else {
-                    rawReply = res.rawReply || '';
-                    const parsed = extractHeatTargetsFromReply(rawReply, catalog.length, Math.max(1, maxL2), Math.max(1, maxL1 + 2));
-                    if (!parsed.parsed) {
-                        fallbackUsed = true;
-                        fallbackReason = res.hasReasoningOnly
-                            ? '小模型深度思考耗尽 Max Tokens（请开启「关闭深度思考」或调大 Max Tokens）'
-                            : (rawReply ? '小模型未返回有效 JSON（可能拒答或偏移），已静默回退本地热度' : '小模型返回空内容，已回退本地热度');
-                    } else {
-                        aiUsed = true;
-                        focusKeys = parsed.focusIndices.map((idx) => catalog[idx]?.entryKey).filter(Boolean);
-                        warmKeys = parsed.warmIndices.map((idx) => catalog[idx]?.entryKey).filter(Boolean);
-                        aiHeatCache.set(cacheKey, {
-                            ts: Date.now(),
-                            focusKeys,
-                            warmKeys,
-                            elapsedMs: Math.round(performance.now() - t0),
-                            model: aiModel,
-                        });
-                    }
-                }
-            }
-
-            // Apply AI semantic heating onto the continuous heat field
-            const focusHeat = Math.min(98, Math.max(92, l2Threshold + 20));
-            const warmHeat = Math.min(l2Threshold - 4, Math.max(l1Threshold + 20, 54));
-
-            for (const fk of focusKeys) {
-                const st = stateByKey.get(fk);
-                if (!st) continue;
-                st.heat = Math.max(st.heat, focusHeat);
-                st.reason = st.localHeat >= l2Threshold ? 'ai_local' : 'ai_focus';
-            }
-            for (const wk of warmKeys) {
-                const st = stateByKey.get(wk);
-                if (!st) continue;
-                if (warmHeat > st.heat) {
-                    st.heat = warmHeat;
-                    st.reason = 'ai_warm';
-                }
-            }
-        }
-    }
-
-    // Step 3: 1-Hop Relationship Graph Heat Radiation from Focal L2 Entries into L1 Mid-Field
-    const focalSeeds = [...heatStates]
-        .filter((st) => st.heat >= l2Threshold)
-        .sort((a, b) => b.heat - a.heat)
-        .slice(0, Math.max(1, maxL2));
-
-    const maxRadiatedHeat = Math.max(l1Threshold + 8, l2Threshold - 5);
-    for (const seed of focalSeeds) {
-        const seedTitle = getEntryTitle(seed.entry).slice(0, 14);
-        for (const nb of (graph.neighbors.get(seed.entryKey) || [])) {
+    // Only selected, directly supported L2 entries can propagate, and only one hop.
+    const compareHeat = (a, b) => b.heat - a.heat || b.localHeat - a.localHeat
+        || Number(b.dbMentioned) - Number(a.dbMentioned) || b.inDegree - a.inDegree;
+    const seeds = heatStates.filter(st => st.heat >= l2Threshold).sort(compareHeat).slice(0, maxL2);
+    for (const seed of seeds) {
+        if (seed.localHeat < l2Threshold) continue;
+        const edges = (graph.neighbors.get(seed.entryKey) || []).filter(nb => eligible.has(nb.key));
+        const damping = Math.min(1, Math.sqrt(4 / Math.max(1, edges.length)));
+        for (const nb of edges.slice(0, 3)) {
             const target = stateByKey.get(nb.key);
-            if (!target) continue;
-            const radiated = Math.min(maxRadiatedHeat, Math.round(30 + nb.weight * 14));
-            if (radiated > target.heat) {
-                target.heat = radiated;
+            const heat = Math.min(l2Threshold - 1, Math.round((28 + 12 * nb.weight) * damping));
+            if (target && heat > target.heat) {
+                target.heat = heat;
                 target.reason = 'graph';
-                target.via = seedTitle;
+                target.via = getEntryTitle(seed.entry).slice(0, 14);
             }
         }
     }
 
-    // Step 4: Strict Zero-Overlap 3-Tier Partitioning (L2 Full / L1 Brief / L0 Card)
-    const ranked = [...heatStates].sort((a, b) =>
-        b.heat - a.heat
-        || b.localHeat - a.localHeat
-        || (b.dbMentioned ? 1 : 0) - (a.dbMentioned ? 1 : 0)
-        || b.inDegree - a.inDegree,
-    );
-
+    const ranked = [...heatStates].sort(compareHeat);
     const l2Items = [];
     const l2Keys = new Set();
     const l1Items = [];
@@ -1763,27 +1297,14 @@ async function runHeatLODPlan({
         }
 
         if (st.heat >= l1Threshold && maxL1 > 0 && l1Items.length < maxL1) {
-            // Smart short-entry promotion: summarizing an already-short entry saves zero tokens
-            const contentLen = String(st.entry.content || '').length;
-            if (contentLen > 0 && contentLen <= briefMaxChars + 80 && l2Items.length < maxL2) {
-                st.tier = 'L2';
-                l2Items.push(st);
-                l2Keys.add(st.entryKey);
-            } else {
-                st.tier = 'L1';
-                l1Items.push(st);
-                l1Keys.add(st.entryKey);
-            }
+            st.tier = 'L1';
+            l1Items.push(st);
+            l1Keys.add(st.entryKey);
             continue;
         }
 
         st.tier = 'L0';
         l0Items.push(st);
-    }
-
-    // Commit deterministic heat snapshot on real generations only
-    if (!isDryRun && !testMode) {
-        commitHeatSnapshot(chatId, turnIndex, heatStates);
     }
 
     const plan = {
@@ -1805,13 +1326,6 @@ async function runHeatLODPlan({
         acuCount: acuEntries.length,
         pinnedCount: pinnedEntries.length,
         dynamicCount: dynamicEntries.length,
-        aiUsed,
-        aiCached,
-        aiModel,
-        dryRunSkippedAi,
-        fallbackUsed,
-        fallbackReason,
-        rawReply,
         elapsedMs: Math.round(performance.now() - t0),
         isDryRun,
         testMode,
@@ -1833,36 +1347,17 @@ async function runHeatLODPlan({
 // Official ST Hooks: generate_interceptor + WORLDINFO_SCAN_DONE
 // ============================================================================
 
-async function smartWorldInfoInterceptor(coreChat, contextSize, abort, type) {
-    try {
-        const eff = resolveEffectiveMode();
-        if (!eff.active) {
-            pendingInterceptorPlan = null;
-            clearAuxExtensionPrompts();
-            return;
-        }
-        const sortedEntries = await getSortedEntries();
-        const plan = await runHeatLODPlan({
-            sortedEntries,
-            chat: coreChat,
-            isDryRun: false,
-            globalScanData: { trigger: type || 'normal' },
-            timedEffects: null,
-        });
-        pendingInterceptorPlan = { plan, ts: Date.now() };
-        const fullSet = new Set([...plan.pinnedKeySet, ...plan.l2Keys]);
-        const l1Block = buildL1BriefBlock(plan, fullSet);
-        const l0Block = buildL0HorizonBlock(plan, fullSet, l1Block?.includedKeys || null);
-        const placement = resolveAuxPlacement(getSettings(), sortedEntries);
-        if (placement.mode === 'ext') {
-            applyAuxExtensionPrompts(l1Block, l0Block, placement);
-        } else {
-            clearAuxExtensionPrompts();
-        }
-    } catch (err) {
-        console.warn('[SmartWorldInfo] interceptor warning:', err);
-        pendingInterceptorPlan = null;
-    }
+function smartWorldInfoInterceptor(coreChat, contextSize, abort, type) {
+    pendingScan = null;
+    clearAuxExtensionPrompts();
+    if (!resolveEffectiveMode().active) return;
+    // Capture the turn before history trimming. ST supplies the actual sorted entries,
+    // delay and cooldown only at WORLDINFO_SCAN_DONE. Score once there.
+    pendingScan = {
+        recent: collectRecentMessages(coreChat, getSettings().contextDepth),
+        trigger: GENERATION_TYPE_TRIGGERS.includes(type) ? type : 'normal',
+        ts: Date.now(),
+    };
 }
 globalThis.smartWorldInfoInterceptor = smartWorldInfoInterceptor;
 
@@ -1877,6 +1372,7 @@ async function onWorldInfoScanDone(args) {
         const isFinalPass = !args.state?.next;
 
         if (!eff.active) {
+            pendingScan = null;
             clearAuxExtensionPrompts();
             if (isFinalPass) {
                 const sorted = args.sortedEntries || [];
@@ -1904,18 +1400,16 @@ async function onWorldInfoScanDone(args) {
             return;
         }
 
-        const isRealGen = Boolean(pendingInterceptorPlan && (Date.now() - pendingInterceptorPlan.ts < 30_000));
-        let plan = isRealGen ? pendingInterceptorPlan.plan : null;
-
-        if (!plan && isFinalPass) {
-            plan = await runHeatLODPlan({
-                sortedEntries: args.sortedEntries || [],
-                chat: [],
-                isDryRun: true,
-                timedEffects: args.timedEffects || null,
-            });
-        }
-        if (!plan) return;
+        const scan = pendingScan && Date.now() - pendingScan.ts < 30_000 ? pendingScan : null;
+        if (!scan && !isFinalPass) return;
+        const plan = scan?.plan || runHeatLODPlan({
+            sortedEntries: args.sortedEntries || [],
+            recent: scan?.recent,
+            globalScanData: { trigger: scan?.trigger || 'normal' },
+            isDryRun: !scan,
+            timedEffects: args.timedEffects || null,
+        });
+        if (scan) scan.plan = plan;
 
         const sorted = args.sortedEntries || [];
         const entryByKey = new Map(sorted.map((e) => [getEntryKey(e), e]));
@@ -1980,9 +1474,13 @@ async function onWorldInfoScanDone(args) {
             }
 
             recordHeatDiagnostics(plan, realActivatedSnapshot, l1Block, l0Block, placement);
-            if (isRealGen) pendingInterceptorPlan = null;
+            if (scan && plan.turnIndex !== undefined) {
+                commitHeatSnapshot(getCurrentChatId(), plan.turnIndex, plan.heatStates);
+            }
+            pendingScan = null;
         }
     } catch (err) {
+        pendingScan = null;
         console.warn('[SmartWorldInfo] WORLDINFO_SCAN_DONE handler warning:', err);
     }
 }
@@ -2006,6 +1504,7 @@ function recordHeatDiagnostics(plan, activatedFullEntries, l1Block, l0Block, pla
                 reason: st.reason,
                 via: st.via,
                 matchedKeys: st.matchedKeys || [],
+                depth: st.depth,
             });
         }
     }
@@ -2087,8 +1586,8 @@ async function compileEntriesToCards(entriesToCompile, { forceAll = false } = {}
     if (!modelName) {
         compileState.visible = true;
         compileState.running = false;
-        compileState.lastError = '请先在「模型」页填写或拉取一个小模型名称。';
-        compileState.logs = [{ ts: new Date().toLocaleTimeString(), text: '✗ 未配置小模型名称，请先前往「模型」页选择模型。', level: 'err' }];
+        compileState.lastError = '请先在「编译模型」页填写或拉取一个小模型名称。';
+        compileState.logs = [{ ts: new Date().toLocaleTimeString(), text: '✗ 未配置小模型名称，请先前往「编译模型」页选择模型。', level: 'err' }];
         renderCompileProgressUI();
         return { ok: false, error: compileState.lastError, compiled: 0, skipped: 0, failed: 0 };
     }
@@ -2202,7 +1701,7 @@ async function compileEntriesToCards(entriesToCompile, { forceAll = false } = {}
                 pushCompileLog(`✗ 第 ${bIdx}/${batchTotal} 批失败 (${sec}s)：${compileState.lastError}`, 'err');
                 renderCompileProgressUI();
                 if (consecutiveFails >= 2 && compileState.compiled === 0) {
-                    pushCompileLog('⚠ 连续 2 批均失败，已自动中止，请检查「模型」页配置或切换更快的小模型。', 'err');
+                    pushCompileLog('⚠ 连续 2 批均失败，已自动中止，请检查「编译模型」页配置或切换更快的小模型。', 'err');
                     break;
                 }
                 continue;
@@ -2288,7 +1787,6 @@ async function compileEntriesToCards(entriesToCompile, { forceAll = false } = {}
         compileState.currentTitles = [];
         compileState.finishedAt = Date.now();
         if (compileState.compiled > 0) {
-            aiHeatCache.clear();
             try { await saveSettings(); } catch { /* ignore */ }
         }
         const totalSec = ((compileState.finishedAt - compileState.startedAt) / 1000).toFixed(1);
@@ -2317,8 +1815,8 @@ async function compileEntriesToCards(entriesToCompile, { forceAll = false } = {}
 // UI Layer (Pure Monochrome OLED, 5 Crisp Tabs, Pin Toggle, Heat Radar)
 // ============================================================================
 
-const MODE_SHORT = { hybrid: '热度+AI', l1: '纯本地', legacy: '老模式' };
-const MODE_LABELS = { hybrid: '本地热度 + AI 语义加温', l1: '纯本地热度引擎', legacy: '原生老模式' };
+const MODE_SHORT = { l1: '本地算法', legacy: '原生' };
+const MODE_LABELS = { l1: '本地算法召回', legacy: '酒馆原生' };
 
 const TIER_BADGES = {
     L2: { text: 'L2 全文', cls: 'swi-tag-bright' },
@@ -2330,10 +1828,14 @@ const TIER_BADGES = {
 };
 
 const REASON_LABELS = {
-    ai_focus: 'AI聚焦',
-    ai_local: 'AI+本地',
-    ai_warm: 'AI加温',
-    local: '本地命中',
+    title: '标题命中',
+    keyword: '关键词',
+    regex: '正则命中',
+    weak: '弱匹配',
+    lexical: '正文线索',
+    combined: '多项命中',
+    follow_up: '承接追问',
+    recent: '近期提及',
     decay: '余温衰减',
     graph: '图谱辐射',
     db_state: '数据库在场',
@@ -2371,7 +1873,7 @@ function setSmartModeEnabled(nextEnabled) {
     if (!s.enabled) clearAuxExtensionPrompts();
     saveSettingsDebounced();
     syncAllSurfaces();
-    notifyToast('info', s.enabled ? '已开启「连续热度景深（新模式）」' : '已关闭，用回「酒馆原生世界书（老模式）」');
+    notifyToast('info', s.enabled ? '已开启本地算法召回' : '已切回酒馆原生世界书');
 }
 
 // ---------- World Info Single-Line Strip ----------
@@ -2392,11 +1894,11 @@ function mountWorldInfoStrip() {
         strip.className = 'swi-wi-strip';
         strip.innerHTML = `
             <div class="swi-wi-left">
-                <label class="checkbox_label margin0 swi-wi-check" title="勾选=连续热度景深新模式；取消=100%用回酒馆原生老模式">
+                <label class="checkbox_label margin0 swi-wi-check" title="勾选使用本地算法，取消后使用酒馆原生世界书">
                     <input type="checkbox" id="swi-wi-quick-toggle" />
                     <span>智能召回</span>
                 </label>
-                <span id="swi-wi-mode-badge" class="swi-wi-badge">热度+AI</span>
+                <span id="swi-wi-mode-badge" class="swi-wi-badge">本地算法</span>
             </div>
             <div class="swi-wi-actions">
                 <div id="swi-wi-open-test" class="menu_button menu_button_icon swi-wi-btn-icon" title="测试当前聊天景深热度">
@@ -2446,7 +1948,7 @@ function syncWorldInfoStrip() {
     } catch { /* ignore */ }
 }
 
-// ---------- Monochrome OLED 5-Tab Modal ----------
+// ---------- Monochrome OLED 4-Tab Modal ----------
 
 function buildPopupHtml() {
     return `
@@ -2455,16 +1957,15 @@ function buildPopupHtml() {
     <div class="swi-head-row">
       <div class="swi-brand">
         <span class="swi-brand-star">✦</span>
-        <span class="swi-brand-title">智能世界书 · 景深热度</span>
-        <span class="swi-brand-ver">v3.2</span>
+        <span class="swi-brand-title">智能世界书 · 本地召回</span>
+        <span class="swi-brand-ver">v3.3</span>
       </div>
     </div>
 
     <div class="swi-segbar" role="tablist">
       <button type="button" class="swi-segbar__btn" data-tab="strategy" role="tab">策略</button>
       <button type="button" class="swi-segbar__btn" data-tab="cards" role="tab">名片</button>
-      <button type="button" class="swi-segbar__btn" data-tab="model" role="tab">模型</button>
-      <button type="button" class="swi-segbar__btn" data-tab="prompts" role="tab">提示词</button>
+      <button type="button" class="swi-segbar__btn" data-tab="model" role="tab">编译模型</button>
       <button type="button" class="swi-segbar__btn" data-tab="diag" role="tab">诊断</button>
     </div>
   </div>
@@ -2473,19 +1974,8 @@ function buildPopupHtml() {
     <!-- TAB 1: Strategy (Streamlined Continuous Heat × LOD) -->
     <div class="swi-pane" data-pane="strategy">
       <div class="swi-group">
-        <div class="swi-group-title">引擎驱动与联动</div>
-        <div class="swi-row">
-          <div class="swi-row-info">
-            <div class="swi-row-label">热度驱动方式</div>
-            <div class="swi-row-desc">混合模式兼顾语义加温与容错；NSFW 零外发可切纯本地热度</div>
-          </div>
-          <div class="swi-row-ctrl">
-            <select id="swi-mode" class="text_pole">
-              <option value="hybrid">本地热度 + AI 语义加温（推荐）</option>
-              <option value="l1">纯本地热度引擎（0 延迟无审查）</option>
-            </select>
-          </div>
-        </div>
+        <div class="swi-group-title">本地算法召回</div>
+        <div class="swi-row-desc">优先匹配标题和关键词，再按正文线索、近期对话和条目关联排序。匹配和诊断均在本地完成，无需配置模型。可在「诊断」查看命中依据。</div>
         <div class="swi-row">
           <div class="swi-row-info">
             <div class="swi-row-label">当前角色独立覆盖</div>
@@ -2495,15 +1985,14 @@ function buildPopupHtml() {
             <select id="swi-char-override" class="text_pole">
               <option value="inherit">跟随全局开关</option>
               <option value="off">强制用回原生老模式</option>
-              <option value="l1">此卡纯本地热度（0 外发）</option>
-              <option value="hybrid">此卡本地热度 + AI 加温</option>
+              <option value="l1">此卡启用本地算法</option>
             </select>
           </div>
         </div>
         <div class="swi-row swi-row-check">
           <div class="swi-row-info">
             <div class="swi-row-label">只读联动数据库状态</div>
-            <div class="swi-row-desc">提取数据库当前在场人物/场景做语义参考并给予中景底温，不修改数据库条目</div>
+            <div class="swi-row-desc">按数据库中的人物和场景名称补充相关摘要，保留数据库原文</div>
           </div>
           <label class="checkbox_label margin0"><input type="checkbox" id="swi-use-db-context" /></label>
         </div>
@@ -2568,7 +2057,7 @@ function buildPopupHtml() {
           <label class="swi-num-tile">
             <span class="swi-num-tile__k">扫描对话楼层</span>
             <input type="number" id="swi-context-depth" class="text_pole" min="1" max="12" step="1" />
-            <span class="swi-num-tile__hint">送入本地与 AI 的最近楼数</span>
+            <span class="swi-num-tile__hint">仅在本地匹配最近几条消息</span>
           </label>
           <label class="swi-num-tile">
             <span class="swi-num-tile__k">L1 / L0 注入位置</span>
@@ -2685,11 +2174,12 @@ function buildPopupHtml() {
     <div class="swi-pane" data-pane="cards" style="display:none;">
       <div class="swi-group">
         <div class="swi-group-title">条目景深与名片库（常驻钉选 📌 · 预览 · 微调）</div>
+        <div class="swi-row-desc">无需编译即可本地召回。手动点击 AI 编译或单条魔杖按钮会将对应条目发给编译模型。</div>
         <div id="swi-cards-summary" class="swi-row-desc">正在读取当前世界书条目…</div>
         <div class="swi-cards-toolbar">
           <div id="swi-compile-cards-btn" class="menu_button menu_button_icon swi-btn-primary">
             <i id="swi-compile-cards-icon" class="fa-solid fa-wand-magic-sparkles"></i>
-            <span id="swi-compile-cards-label">预编译未编译条目</span>
+            <span id="swi-compile-cards-label">AI 编译缺失名片</span>
           </div>
           <div id="swi-stop-compile-btn" class="menu_button menu_button_icon swi-fit-btn" style="display:none;" title="立即停止当前编译">
             <i class="fa-solid fa-stop"></i>
@@ -2723,7 +2213,8 @@ function buildPopupHtml() {
     <!-- TAB 3: Model & API -->
     <div class="swi-pane" data-pane="model" style="display:none;">
       <div class="swi-group">
-        <div class="swi-group-title">语义加温与名片编译小模型</div>
+        <div class="swi-group-title">名片编译模型（可选）</div>
+        <div class="swi-row-desc">仅供手动编译名片使用，不参与聊天匹配或诊断。</div>
         <div class="swi-stack-field">
           <label for="swi-model">模型名称（自由输入，或点右侧一键拉取）</label>
           <div class="swi-input-bar">
@@ -2775,68 +2266,9 @@ function buildPopupHtml() {
         </div>
       </div>
 
-      <div class="swi-group">
-        <div class="swi-group-title">请求参数</div>
-        <div class="swi-num-grid swi-num-grid-3">
-          <label class="swi-num-tile">
-            <span class="swi-num-tile__k">超时回退 (ms)</span>
-            <input type="number" id="swi-timeout" class="text_pole" min="1500" max="20000" step="500" />
-          </label>
-          <label class="swi-num-tile">
-            <span class="swi-num-tile__k">Temperature</span>
-            <input type="number" id="swi-temperature" class="text_pole" min="0" max="1.5" step="0.05" />
-          </label>
-          <label class="swi-num-tile">
-            <span class="swi-num-tile__k">Max Tokens</span>
-            <input type="number" id="swi-max-tokens" class="text_pole" min="64" max="2048" step="64" />
-          </label>
-        </div>
-      </div>
     </div>
 
-    <!-- TAB 4: Prompt Segments (shujuku style + Explicit Save Button) -->
-    <div class="swi-pane" data-pane="prompts" style="display:none;">
-      <div class="swi-prompts-bar">
-        <div class="swi-var-chips">
-          <span class="swi-var-label">变量:</span>
-          <code class="swi-var-chip" data-var="{{db_state}}">{{db_state}}</code>
-          <code class="swi-var-chip" data-var="{{context}}">{{context}}</code>
-          <code class="swi-var-chip" data-var="{{catalog}}">{{catalog}}</code>
-          <code class="swi-var-chip" data-var="{{max_l2}}">{{max_l2}}</code>
-          <code class="swi-var-chip" data-var="{{max_l1}}">{{max_l1}}</code>
-        </div>
-        <div class="swi-prompts-actions">
-          <div id="swi-reset-prompts" class="menu_button menu_button_icon swi-fit-btn" title="恢复默认景深加温提示词段落">
-            <i class="fa-solid fa-rotate-left"></i>
-            <span>恢复默认</span>
-          </div>
-          <div id="swi-save-prompts" class="menu_button menu_button_icon swi-btn-primary" title="立即保存提示词并清缓存生效">
-            <i class="fa-solid fa-floppy-disk"></i>
-            <span id="swi-save-prompts-label">保存提示词</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="swi-prompt-segs">
-        <div class="swi-prompt-segs__add">
-          <div id="swi-seg-add-top" class="menu_button menu_button_icon swi-prompt-segs__add-btn">
-            <i class="fa-solid fa-plus"></i>
-            <span>在最上方插入</span>
-          </div>
-        </div>
-
-        <ol id="swi-seg-list" class="swi-prompt-segs__list"></ol>
-
-        <div class="swi-prompt-segs__add">
-          <div id="swi-seg-add-bottom" class="menu_button menu_button_icon swi-prompt-segs__add-btn">
-            <i class="fa-solid fa-plus"></i>
-            <span>在最下方插入</span>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- TAB 5: Diagnostics (Heat Radar) -->
+    <!-- TAB 4: Diagnostics -->
     <div class="swi-pane" data-pane="diag" style="display:none;">
       <div class="swi-diag-toolbar">
         <div id="swi-test-recall-btn" class="menu_button menu_button_icon swi-btn-primary">
@@ -2883,7 +2315,7 @@ function renderCompileProgressUI() {
     if (label) {
         label.textContent = compileState.running
             ? `编译中 (${compileState.processed}/${compileState.total})…`
-            : '预编译未编译条目';
+            : 'AI 编译缺失名片';
     }
 
     if (!panel) return;
@@ -3025,7 +2457,6 @@ async function renderCardsTab() {
             pinBtn.addEventListener('click', async () => {
                 const pins = getPinsStore();
                 pins[key] = !isPinned;
-                aiHeatCache.clear();
                 await saveSettings();
                 notifyToast('info', pins[key] ? `已钉选「${title}」为常驻全段` : `已将「${title}」放入动态景深池`);
                 renderCardsTab();
@@ -3129,7 +2560,6 @@ async function renderCardsTab() {
                     source: 'manual',
                     updatedAt: Date.now(),
                 };
-                aiHeatCache.clear();
                 await saveSettings();
                 notifyToast('success', `已保存「${title}」`);
                 renderCardsTab();
@@ -3145,128 +2575,6 @@ async function renderCardsTab() {
     }
 }
 
-// ---------- Prompt Segments Tab (shujuku style + Explicit Save) ----------
-
-function updateSavePromptsButtonState() {
-    const lbl = activePopupRoot?.querySelector('#swi-save-prompts-label');
-    if (lbl) lbl.textContent = promptsDirty ? '保存提示词 *' : '保存提示词';
-}
-
-function renderPromptSegmentsList() {
-    if (!activePopupRoot) return;
-    const list = activePopupRoot.querySelector('#swi-seg-list');
-    if (!list) return;
-
-    const s = getSettings();
-    const segs = s.promptSegments;
-
-    if (!Array.isArray(segs) || segs.length === 0) {
-        list.innerHTML = '<li class="swi-prompt-segs__empty">暂无提示词段落，点击上方或下方按钮添加第一段。</li>';
-        return;
-    }
-
-    list.innerHTML = '';
-    segs.forEach((seg, idx) => {
-        const li = document.createElement('li');
-        li.className = 'swi-prompt-segs__item';
-        if (seg.enabled === false) li.classList.add('is-disabled');
-
-        const head = document.createElement('header');
-        head.className = 'swi-prompt-segs__item-head';
-
-        const idxSpan = document.createElement('span');
-        idxSpan.className = 'swi-prompt-segs__index';
-        idxSpan.textContent = `#${idx + 1}`;
-        head.appendChild(idxSpan);
-
-        const enLabel = document.createElement('label');
-        enLabel.className = 'checkbox_label margin0 swi-prompt-segs__enable';
-        const enChk = document.createElement('input');
-        enChk.type = 'checkbox';
-        enChk.checked = seg.enabled !== false;
-        enChk.addEventListener('change', () => {
-            seg.enabled = enChk.checked;
-            li.classList.toggle('is-disabled', !seg.enabled);
-            promptsDirty = true;
-            updateSavePromptsButtonState();
-        });
-        const enTxt = document.createElement('span');
-        enTxt.textContent = '启用';
-        enLabel.appendChild(enChk);
-        enLabel.appendChild(enTxt);
-        head.appendChild(enLabel);
-
-        const roleSel = document.createElement('select');
-        roleSel.className = 'text_pole swi-prompt-segs__role';
-        roleSel.innerHTML = `<option value="SYSTEM">SYSTEM</option><option value="USER">USER</option><option value="ASSISTANT">ASSISTANT</option>`;
-        roleSel.value = seg.role || 'USER';
-        roleSel.addEventListener('change', () => {
-            seg.role = roleSel.value;
-            promptsDirty = true;
-            updateSavePromptsButtonState();
-        });
-        head.appendChild(roleSel);
-
-        const actions = document.createElement('div');
-        actions.className = 'swi-prompt-segs__actions';
-
-        const upBtn = document.createElement('div');
-        upBtn.className = 'menu_button menu_button_icon swi-seg-act' + (idx === 0 ? ' disabled' : '');
-        upBtn.title = '上移一段';
-        upBtn.innerHTML = '<i class="fa-solid fa-arrow-up"></i>';
-        upBtn.addEventListener('click', () => {
-            if (idx <= 0) return;
-            [segs[idx - 1], segs[idx]] = [segs[idx], segs[idx - 1]];
-            promptsDirty = true;
-            updateSavePromptsButtonState();
-            renderPromptSegmentsList();
-        });
-
-        const downBtn = document.createElement('div');
-        downBtn.className = 'menu_button menu_button_icon swi-seg-act' + (idx === segs.length - 1 ? ' disabled' : '');
-        downBtn.title = '下移一段';
-        downBtn.innerHTML = '<i class="fa-solid fa-arrow-down"></i>';
-        downBtn.addEventListener('click', () => {
-            if (idx >= segs.length - 1) return;
-            [segs[idx + 1], segs[idx]] = [segs[idx], segs[idx + 1]];
-            promptsDirty = true;
-            updateSavePromptsButtonState();
-            renderPromptSegmentsList();
-        });
-
-        const delBtn = document.createElement('div');
-        delBtn.className = 'menu_button menu_button_icon swi-seg-act';
-        delBtn.title = '删除该段落';
-        delBtn.innerHTML = '<i class="fa-solid fa-trash-can"></i>';
-        delBtn.addEventListener('click', () => {
-            segs.splice(idx, 1);
-            promptsDirty = true;
-            updateSavePromptsButtonState();
-            renderPromptSegmentsList();
-        });
-
-        actions.appendChild(upBtn);
-        actions.appendChild(downBtn);
-        actions.appendChild(delBtn);
-        head.appendChild(actions);
-
-        const ta = document.createElement('textarea');
-        ta.className = 'text_pole swi-prompt-segs__textarea';
-        ta.rows = Math.max(3, Math.min(9, String(seg.content || '').split('\n').length + 1));
-        ta.placeholder = '输入该段提示词内容（支持 {{db_state}}、{{context}}、{{catalog}}、{{max_l2}}、{{max_l1}}）…';
-        ta.value = seg.content || '';
-        ta.addEventListener('input', () => {
-            seg.content = ta.value;
-            promptsDirty = true;
-            updateSavePromptsButtonState();
-        });
-
-        li.appendChild(head);
-        li.appendChild(ta);
-        list.appendChild(li);
-    });
-}
-
 function switchModalTab(tabName) {
     activeTab = tabName || 'strategy';
     if (!activePopupRoot) return;
@@ -3278,8 +2586,7 @@ function switchModalTab(tabName) {
     activePopupRoot.querySelectorAll('.swi-pane').forEach((el) => {
         el.style.display = el.dataset.pane === activeTab ? '' : 'none';
     });
-    if (activeTab === 'prompts') renderPromptSegmentsList();
-    else if (activeTab === 'cards') renderCardsTab();
+    if (activeTab === 'cards') renderCardsTab();
 }
 
 function syncPopupFromSettings() {
@@ -3297,7 +2604,6 @@ function syncPopupFromSettings() {
         if (el) el.checked = Boolean(checked);
     };
 
-    setVal('#swi-mode', s.mode === 'l1' ? 'l1' : 'hybrid');
     setVal('#swi-char-override', eff.override || 'inherit');
     const charNameEl = root.querySelector('#swi-cur-char-name');
     if (charNameEl) charNameEl.textContent = getCurrentCharName();
@@ -3351,12 +2657,7 @@ function syncPopupFromSettings() {
     setVal('#swi-api-url', s.apiUrl || '');
     setVal('#swi-api-key', s.apiKey || '');
     setVal('#swi-model', s.model || '');
-    setVal('#swi-timeout', String(s.timeoutMs ?? 6500));
-    setVal('#swi-temperature', String(s.temperature ?? 0.1));
-    setVal('#swi-max-tokens', String(s.maxTokens ?? 512));
-
     if (cachedFetchedModels.length > 0) populateModelDropdown(cachedFetchedModels);
-    updateSavePromptsButtonState();
     renderPopupDiagnostics();
 }
 
@@ -3412,8 +2713,6 @@ function renderPopupDiagnostics() {
     const summary = !d.active
         ? `老模式（ST 原生） · 共注入 ${d.totalActivated} 条 · ${d.timestamp}`
         : `${d.testMode ? '[测试] ' : ''}${MODE_LABELS[d.mode] || d.mode}`
-            + (d.aiUsed ? (d.aiCached ? ' · 缓存命中' : ` · ${d.aiModel}`) : '')
-            + (d.dryRunSkippedAi ? ' · 预览仅跑本地' : '')
             + ` · ${d.elapsedMs}ms · ${d.timestamp}`;
 
     const extras = [];
@@ -3431,11 +2730,7 @@ function renderPopupDiagnostics() {
 
     html += `<div class="swi-diag-meta">${escapeHtml(summary)}${extras.length ? '<br>' + escapeHtml(extras.join(' · ')) : ''}</div>`;
 
-    if (d.fallbackUsed && d.fallbackReason) {
-        html += `<div class="swi-diag-warn"><i class="fa-solid fa-triangle-exclamation"></i> ${escapeHtml(d.fallbackReason)}</div>`;
-    } else if (d.fallbackReason && d.dynamicCount === 0) {
-        html += `<div class="swi-diag-empty">${escapeHtml(d.fallbackReason)}</div>`;
-    }
+    if (d.note) html += `<div class="swi-diag-empty">${escapeHtml(d.note)}</div>`;
 
     if (items.length === 0) {
         html += `<div class="swi-diag-empty">本轮暂无活跃或带热度的条目。</div>`;
@@ -3446,6 +2741,8 @@ function renderPopupDiagnostics() {
             const isDynamic = it.tier === 'L2' || it.tier === 'L1' || it.tier === 'L0';
             const fillCls = it.tier === 'L2' ? 'is-l2' : (it.tier === 'L1' ? 'is-l1' : 'is-l0');
             const reasonTxt = formatReasonLabel(it.reason, it.via);
+            const evidence = it.matchedKeys?.length
+                ? `${it.depth ? `前 ${it.depth} 条 · ` : ''}${it.matchedKeys.join(' · ')}` : '';
             const heatHtml = isDynamic
                 ? `<div class="swi-heat-meter">
                      <div class="swi-heat-bar"><div class="swi-heat-fill ${fillCls}" style="width:${Math.max(4, Math.min(100, it.heat))}%"></div></div>
@@ -3454,7 +2751,9 @@ function renderPopupDiagnostics() {
                 : '';
             html += `<div class="swi-diag-row">
                 <span class="swi-tag ${badge.cls}">${badge.text}</span>
-                <span class="swi-diag-name" title="${escapeHtml(it.world)}">${escapeHtml(it.title)}</span>
+                <div class="swi-diag-name" title="${escapeHtml(it.world)}">${escapeHtml(it.title)}
+                    ${evidence ? `<small class="swi-evidence">${escapeHtml(evidence)}</small>` : ''}
+                </div>
                 ${heatHtml}
                 <span class="swi-diag-reason">${escapeHtml(reasonTxt)}</span>
             </div>`;
@@ -3469,10 +2768,6 @@ function renderPopupDiagnostics() {
         const capInfo = d.l0TotalRemaining > d.l0Count ? ` / 池内剩余 ${d.l0TotalRemaining} 条` : '';
         html += `<details class="swi-raw"><summary>查看注入的 L0 远景名片（${d.l0Count} 条${capInfo} · ${d.l0Chars} 字）</summary><pre>${escapeHtml(d.l0Preview)}</pre></details>`;
     }
-    if (d.rawReply) {
-        html += `<details class="swi-raw"><summary>查看小模型原始回复</summary><pre>${escapeHtml(d.rawReply)}</pre></details>`;
-    }
-
     box.innerHTML = html;
 }
 
@@ -3488,21 +2783,8 @@ async function handleTestRecall() {
 
     try {
         const sortedEntries = await getSortedEntries();
-        const plan = await runHeatLODPlan({
-            sortedEntries,
-            chat: [],
-            isDryRun: false,
-            globalScanData: { trigger: 'normal' },
-            timedEffects: null,
-            forceAi: true,
-            bypassCache: true,
-            testMode: true,
-        });
-        if (plan.fallbackUsed) {
-            notifyToast('warning', `测试完成（已回退纯本地热度）：${plan.fallbackReason}`);
-        } else {
-            notifyToast('success', `测试完成：常驻 ${plan.pinnedCount} · L2 ${plan.l2Items.length} · L1 ${plan.l1Items.length} (${plan.elapsedMs}ms)`);
-        }
+        const plan = runHeatLODPlan({ sortedEntries, testMode: true });
+        notifyToast('success', `本地测试完成 · 常驻 ${plan.pinnedCount} · L2 ${plan.l2Items.length} · L1 ${plan.l1Items.length} (${plan.elapsedMs}ms)`);
     } catch (err) {
         notifyToast('error', `测试异常：${err?.message || err}`);
     }
@@ -3514,7 +2796,6 @@ function bindPopupEvents(root) {
     root.querySelector('#swi-clear-heat-btn')?.addEventListener('click', () => {
         const chatId = getCurrentChatId() || '__default__';
         chatHeatHistory.delete(String(chatId));
-        aiHeatCache.clear();
         notifyToast('info', '已重置当前聊天的热度记忆与缓存。');
     });
 
@@ -3590,7 +2871,6 @@ function bindPopupEvents(root) {
                     }
                 }
             }
-            aiHeatCache.clear();
             await saveSettings();
             notifyToast('success', `已导入 ${count} 条名片${pinCount ? `与 ${pinCount} 条钉选` : ''}`);
             renderCardsTab();
@@ -3603,70 +2883,12 @@ function bindPopupEvents(root) {
 
     root.querySelector('#swi-clear-cards-btn')?.addEventListener('click', async () => {
         extension_settings[CARDS_KEY] = {};
-        aiHeatCache.clear();
         await saveSettings();
         notifyToast('info', '已清空名片缓存（手动钉选 📌 已保留）');
         renderCardsTab();
     });
 
-    // Prompts tab actions
-    root.querySelectorAll('.swi-var-chip').forEach((chip) => {
-        chip.addEventListener('click', () => {
-            const val = chip.dataset.var || '';
-            if (navigator.clipboard?.writeText) {
-                navigator.clipboard.writeText(val).then(() => notifyToast('info', `已复制 ${val}`)).catch(() => {});
-            }
-        });
-    });
-
-    root.querySelector('#swi-seg-add-top')?.addEventListener('click', () => {
-        getSettings().promptSegments.unshift({ role: 'SYSTEM', enabled: true, content: '' });
-        promptsDirty = true;
-        updateSavePromptsButtonState();
-        renderPromptSegmentsList();
-    });
-
-    root.querySelector('#swi-seg-add-bottom')?.addEventListener('click', () => {
-        getSettings().promptSegments.push({ role: 'USER', enabled: true, content: '' });
-        promptsDirty = true;
-        updateSavePromptsButtonState();
-        renderPromptSegmentsList();
-    });
-
-    root.querySelector('#swi-save-prompts')?.addEventListener('click', async () => {
-        const btn = root.querySelector('#swi-save-prompts');
-        if (btn) btn.classList.add('disabled');
-        try {
-            aiHeatCache.clear();
-            await saveSettings();
-            promptsDirty = false;
-            updateSavePromptsButtonState();
-            notifyToast('success', '提示词已保存并立即生效');
-        } catch (err) {
-            notifyToast('error', `保存失败：${err?.message || err}`);
-        } finally {
-            if (btn) btn.classList.remove('disabled');
-        }
-    });
-
-    root.querySelector('#swi-reset-prompts')?.addEventListener('click', async () => {
-        const s = getSettings();
-        s.promptSegments = createDefaultPromptSegments();
-        aiHeatCache.clear();
-        promptsDirty = false;
-        updateSavePromptsButtonState();
-        renderPromptSegmentsList();
-        await saveSettings();
-        notifyToast('info', '已恢复并保存默认景深加温提示词段落');
-    });
-
-    // Strategy & Model bindings
-    root.querySelector('#swi-mode')?.addEventListener('change', (e) => {
-        getSettings().mode = e.target.value;
-        saveSettingsDebounced();
-        syncAllSurfaces();
-    });
-
+    // Strategy & manual card compiler
     root.querySelector('#swi-char-override')?.addEventListener('change', (e) => {
         const s = getSettings();
         const charKey = getCurrentCharKey();
@@ -3681,7 +2903,6 @@ function bindPopupEvents(root) {
     const bindCheck = (sel, key, resync = false) => {
         root.querySelector(sel)?.addEventListener('change', (e) => {
             getSettings()[key] = Boolean(e.target.checked);
-            aiHeatCache.clear();
             saveSettingsDebounced();
             if (resync) syncAllSurfaces();
         });
@@ -3776,12 +2997,6 @@ function bindPopupEvents(root) {
     bindInput('#swi-api-url', 'apiUrl', (v) => String(v).trim());
     bindInput('#swi-api-key', 'apiKey', (v) => String(v).trim());
     bindInput('#swi-model', 'model', (v) => String(v).trim(), true);
-    bindInput('#swi-timeout', 'timeoutMs', (v) => Math.max(1500, Math.min(20000, parseInt(v, 10) || 6500)));
-    bindInput('#swi-temperature', 'temperature', (v) => {
-        const n = parseFloat(v);
-        return Number.isFinite(n) ? Math.max(0, Math.min(1.5, n)) : 0.1;
-    });
-    bindInput('#swi-max-tokens', 'maxTokens', (v) => Math.max(64, Math.min(2048, parseInt(v, 10) || 512)));
 
     root.querySelector('#swi-toggle-key-vis')?.addEventListener('click', () => {
         const inp = root.querySelector('#swi-api-key');
@@ -3865,7 +3080,8 @@ function initExtension() {
         syncAllSurfaces();
     });
     eventSource.on(event_types.CHAT_CHANGED, () => {
-        pendingInterceptorPlan = null;
+        pendingScan = null;
+        lastDiagnostics = null;
         syncAllSurfaces();
         if (activePopupRoot && activeTab === 'cards') renderCardsTab();
     });

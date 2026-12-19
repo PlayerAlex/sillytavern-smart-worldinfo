@@ -119,7 +119,7 @@ function getRecallIndex(rows) {
     // Compare the original comments before parsing metadata. ST clones entries
     // each scan, so check full strings, resolved macros and matching flags.
     const documents = rows.map(({ entry, key }) => ({
-        key, comment: entry.comment, manual: manualDescription(key), content: String(entry.content || ''),
+        key, world: entry.world, comment: entry.comment, manual: manualDescription(key), content: String(entry.content || ''),
         keys: (entry.key || []).map(expandKey).filter(Boolean),
         sensitive: entry.caseSensitive ?? world_info_case_sensitive,
         whole: entry.matchWholeWords ?? (world_info_match_whole_words || undefined),
@@ -193,10 +193,12 @@ function messagesFrom(chat, depth) {
 const REASON = {
     title: '标题命中', keyword: '关键词命中', regex: '正则命中', resolved: '共用称呼和独有线索',
     phrase: '原文连续短语', clues: '两处相邻线索', follow: '承接追问',
+    scene: '到场与职务', door: '承接进门动作', venue: '承接上条地点', activity: '到场与人物活动', roster: '名录与人物原文一致',
+    sceneTie: '同一地点有多人符合，未补选',
     shared: '称呼有歧义', ambiguous: '追问指向不明', partial: '只有一处线索', weak: '单字或常用词',
 };
 
-function selectEntries(entries, messages, { trigger = 'normal', timed, native, source = '测试' } = {}) {
+function selectEntries(entries, messages, { trigger = 'normal', timed, native, budget, source = '测试' } = {}) {
     const started = performance.now();
     const s = settings();
     const rows = [], corpus = [], candidates = [], pinned = [], retained = [];
@@ -249,7 +251,13 @@ function selectEntries(entries, messages, { trigger = 'normal', timed, native, s
         for (const row of corpus) {
             const hit = hits.get(row.key);
             if (!hit) continue;
-            row.hit = hit;
+            // Budget and expanded text belong to the current scan, not the search cache.
+            if (budget?.overflowed && hit.priority > 0 && hit.priority < 1) {
+                row.reason = '酒馆预算已满，不补选';
+                continue;
+            }
+            row.hit = hit.label && (budget?.overflowed || native?.get(row.key)?.content?.includes(hit.label))
+                ? { ...hit, label: '' } : hit;
             row.reason = REASON[hit.reason];
             if (hit.priority) candidates.push(row);
         }
@@ -281,14 +289,18 @@ function onWorldInfoScanDone(args) {
     }
     const live = pending && pending.chatId === getCurrentChatId() && Date.now() - pending.time < 30000;
     const native = args.activated.entries;
-    // Decide once on the final pass, after native recursion. Keep original entry
-    // objects and positions. A preview never replaces the last generation report.
+    // Decide once after native recursion. A preview never replaces the last generation report.
     const result = selectEntries(args.sortedEntries, live ? pending.messages : messagesFrom(getContext().chat || [], s.depth), {
-        trigger: live ? pending.trigger : 'normal', timed: args.timedEffects, native, source: live ? '上次生成' : '预览',
+        trigger: live ? pending.trigger : 'normal', timed: args.timedEffects, native, budget: args.budget, source: live ? '上次生成' : '预览',
     });
     for (const row of result.rows) {
         if (row.state === 'skipped') native.delete(row.key);
-        if ((row.state === 'selected' || row.state === 'pinned') && !native.has(row.key)) native.set(row.key, row.entry);
+        if (row.state === 'selected' && row.hit.label) {
+            // ST sends content, not the comment. Label only the transient copy
+            // of a newly discovered profile whose title equals a literal key.
+            const entry = native.get(row.key) ?? row.entry;
+            native.set(row.key, { ...entry, content: `【${row.hit.label}】\n${entry.content}` });
+        } else if ((row.state === 'selected' || row.state === 'pinned') && !native.has(row.key)) native.set(row.key, row.entry);
     }
     if (live) {
         lastScan = result;
@@ -309,7 +321,7 @@ async function testRecall(input = '') {
 
 function buildPopupHtml() {
     return `<section id="smart-wi-modal">
-        <header><strong>世界书召回</strong><span>本地匹配 · v4.2</span></header>
+        <header><strong>世界书召回</strong><span>本地匹配 · 场景试验版</span></header>
         <div class="swi-query">
             <textarea id="swi-query" class="text_pole" rows="2" aria-label="测试句子" placeholder="输入一句话单独测试，留空则用当前对话"></textarea>
             <div class="swi-actions">
@@ -323,7 +335,7 @@ function buildPopupHtml() {
             <div class="swi-options">
                 <label>每轮最多选几条 <input id="swi-limit" type="number" min="0" max="30" step="1" class="text_pole"></label>
                 <label>副关键词扫描条数 <input id="swi-depth" type="number" min="1" max="12" step="1" class="text_pole"></label>
-                <small>只匹配最新消息。追问最多回看两条，扫描条数设为 1 时不回看。上限设为 0 时只保留常驻和酒馆接管的条目。</small>
+                <small>到场时可按职务或活动补选一人。推门或明确办事时可承接上一条的地点。追问最多回看两条，扫描条数设为 1 时不回看。上限为 0 时只保留常驻和酒馆接管的条目。</small>
                 <label for="swi-fixed">标题含这些词时常驻，可用逗号分隔</label>
                 <textarea id="swi-fixed" class="text_pole" rows="2"></textarea>
                 <small>设置变更从下一次测试或生成起生效。测试不会发送消息，也不会改变上次生成记录。</small>
@@ -332,15 +344,25 @@ function buildPopupHtml() {
     </section>`;
 }
 
+function formatEvidence(hit) {
+    const quote = words => words.map(word => `「${word}」`).join(' + ');
+    if (!hit.proof) return display((hit.depth ? `前 ${hit.depth} 条 · ` : '') + quote(hit.words));
+    const { visit, intent, profile } = hit.proof;
+    const lines = hit.depth ? [`上条 · ${quote(visit)}`, `本轮 · ${quote(intent)}`]
+        : [`本轮 · ${quote([...visit, ...intent])}`];
+    lines.push(`设定 · ${quote(profile)}`);
+    if (hit.roster) lines.push(`名录 · ${hit.roster}`);
+    return '<br>' + lines.map(display).join('<br>');
+}
+
 function renderRows(target, rows) {
     target.innerHTML = rows.map(row => {
         const { entry, hit } = row;
         const codes = row.reason === '数据库保护' ? entry.key?.filter(key => /^AM\d+$/i.test(String(key).trim())) : null;
-        const evidence = hit ? `${hit.depth ? `前 ${hit.depth} 条 · ` : ''}${hit.words.map(word => `「${word}」`).join(' + ')}`
-            : codes?.length ? `· 编号 ${codes.join('、')}` : '';
+        const evidence = hit ? formatEvidence(hit) : codes?.length ? display(`· 编号 ${codes.join('、')}`) : '';
         return `<details class="swi-item" data-row="${row.index}">
             <summary><b>${display(row.title)}</b> <small>${display(entry.world)} #${display(entry.uid)}</small>
-                <span class="swi-proof">${display(row.reason)} ${display(evidence)}</span>
+                <span class="swi-proof">${display(row.reason)}${hit?.label && row.state === 'selected' ? ` · 附姓名【${display(hit.label)}】` : ''} ${evidence}</span>
             </summary>
         </details>`;
     }).join('') || '<small>没有符合条件的条目。</small>';
@@ -363,6 +385,7 @@ function showEntry(details, row) {
 function explainEmpty(result) {
     if (!result.limit) return '动态上限为 0，本轮只保留常驻和酒馆接管的条目。';
     if (!result.query) return '输入一句话试试，或在聊天中发送消息后查看。';
+    if (result.rows.some(row => row.hit?.reason === 'sceneTie')) return '同一地点有多人符合。展开「未选条目」可查看共同线索。';
     const ambiguous = result.rows.find(row => row.hit?.reason === 'ambiguous');
     if (ambiguous) return `前 ${ambiguous.hit.depth} 条消息里有多个可能的对象。试着补充名字或特征。`;
     const shared = result.rows.find(row => row.hit?.reason === 'shared');
@@ -399,7 +422,8 @@ function showResult(result) {
         <p class="swi-input">${display(result.query || '暂无可匹配的消息')}</p>
         ${panel.testing ? '<small>本地试算，实际生成还会检查冷却、延迟和触发类型。</small>' : ''}
         <div id="swi-selected"></div>
-        ${result.selected.length ? '<small>点条目查看原文和关键词。</small>' : ''}
+        ${result.selected.some(row => row.hit.proof) ? '<small>按设定补选了相关人物，是否在场由剧情决定。点条目看原文。</small>'
+            : result.selected.length ? '<small>点条目查看原文和关键词。</small>' : ''}
         <details id="swi-find"><summary>未选条目</summary>
             <input class="text_pole" type="search" id="swi-search" aria-label="查找未选条目" placeholder="按标题、关键词、书名或编号查找">
             <small id="swi-count"></small> <button type="button" id="swi-more" hidden>显示全部</button>

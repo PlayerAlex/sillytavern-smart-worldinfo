@@ -46,11 +46,11 @@ export async function makeHost(options = {}, dom = null) {
     host.ui = plugin.namespace;
     host.settings = extension_settings;
     host.changeChat = id => { host.chatId = id; events.chat(); };
-    host.scan = async (messages, { native = [], dry = false, timedEffects, trigger = 'normal', recurse = false } = {}) => {
+    host.scan = async (messages, { native = [], dry = false, timedEffects, trigger = 'normal', recurse = false, budget } = {}) => {
         host.chat = messages.map((m, i) => typeof m === 'string' ? { mes: m, is_user: (messages.length - i) % 2 === 1 } : m);
         if (!dry) context.smartWorldInfoInterceptor(host.chat, 8192, null, trigger);
         const entries = new Map(native.map(row => [`${row.world}.${row.uid}`, row]));
-        const args = { activated: { entries }, sortedEntries: host.entries, timedEffects, state: { next: 0 } };
+        const args = { activated: { entries }, sortedEntries: host.entries, timedEffects, state: { next: 0 }, budget };
         if (recurse) await events.scan({ ...args, state: { next: 1, loopCount: 1 } });
         await events.scan(args);
         if (host.requests) throw Error('Matching sent a network request');

@@ -93,6 +93,23 @@ test('respect case and substring flags through both names and body retrieval', (
     assert.equal(recall(idx, ['Joanne']).get('b').reason, 'title');
 });
 
+test('Han lookups verify colliding prefixes and the third character across repeated mixed-language queries', () => {
+    // 风雪 and 河港 share a position bucket. Neither can supply the other's evidence.
+    const idx = buildRecallIndex([
+        { key: 'a', title: '山路', keys: [], content: '风雪岭北侧有琉璃桥。Rose Quartz', sensitive: true },
+        { key: 'b', title: '航线', keys: [], content: '河港镇南侧有小码头。blue amber' },
+    ]);
+    for (let i = 0; i < 2; i++) {
+        assert.deepEqual([...recall(idx, ['风雪岭']).keys()], ['a']);
+        assert.deepEqual([...recall(idx, ['河港镇']).keys()], ['b']);
+        assert.equal(recall(idx, ['风雪镇']).size, 0);
+        assert.equal(recall(idx, ['河港岭']).size, 0);
+        assert.deepEqual(chosen(recall(idx, ['风雪岭上的琉璃桥，BLUE AMBER'])), ['a', 'b']);
+        assert.deepEqual(chosen(recall(idx, ['rose quartz'])), []);
+        assert.deepEqual(chosen(recall(idx, ['Rose Quartz'])), ['a']);
+    }
+});
+
 const lore = buildRecallIndex([
     { key: 'port', keys: [], title: '雪港', content: '北方的港口。' },
     { key: 'curfew', keys: [], title: '港务条例', content: '雪港的宵禁从午夜开始，通行需出示蓝铜令。' },

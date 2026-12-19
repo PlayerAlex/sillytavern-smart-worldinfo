@@ -218,15 +218,125 @@ test('ACU takeover survives a temporary constant flag; skill descriptions alone 
     assert.deepEqual(selected(await h.ui.testRecall('旧塔')), ['book.1']);
 });
 
-test('manual precision and recall never invent labels or count pinned entries', async () => {
+test('the inspector shows evidence without grading controls or collapsed bodies', async () => {
     const h = await makeHost();
-    h.entries = [entry(1,'甲板'),entry(2,'桅杆'),entry(3,'风帆'),entry(4,'规则')];
-    const result = await h.ui.testRecall('甲板和桅杆');
-    const labels = new Map([['book.1','correct']]);
-    assert.doesNotMatch(h.ui.reviewSummary(result, labels), /%/);
-    labels.set('book.2','wrong'); labels.set('book.3','missed');
-    assert.match(h.ui.reviewSummary(result, labels), /查准率 1\/2（50%）/);
-    assert.doesNotMatch(h.ui.reviewSummary(result, labels), /召回率/);
-    assert.match(h.ui.reviewSummary(result, labels, true), /召回率 1\/2（50%）/);
-    assert.doesNotMatch(h.ui.reviewSummary({selected: []}, new Map(), true), /%|NaN/);
+    h.entries = [entry(1,'甲板'), entry(2,'桅杆','悬挂蓝铜风铃'), entry(3,'规则')];
+    const result = await h.ui.testRecall('甲板上的蓝铜风铃');
+    const list = {};
+    h.ui.renderRows(list, result.selected);
+    assert.match(list.innerHTML, /标题命中 「甲板」/);
+    assert.match(list.innerHTML, /原文连续短语 「蓝铜风铃」/);
+    assert.doesNotMatch(list.innerHTML, /规则|<pre|悬挂|data-pin|data-review|正确|误选|漏选|查准率|召回率/);
+    assert.equal(h.saves, 0);
+});
+
+test('identical previews reuse only the search, respecting new placement, limits and native activations', async () => {
+    const h = await makeHost({ maxEntries: 1 });
+    const chapter = entry(1, '日志', '首章', { world: 'other', key: ['AM0001'] });
+    h.entries = [entry(1, '雪港'), entry(2, '山城'), chapter];
+    const query = ['雪港和山城'];
+    await h.scan(query, { native: [chapter] });
+    const report = h.ui.lastScan;
+    assert.deepEqual(selected(report), ['book.1']);
+    h.entries = structuredClone(h.entries);
+    h.entries[0].depth = 7;
+    h.settings.smartWorldInfo.maxEntries = 2;
+    const preview = await h.scan(query, { dry: true });
+    assert.deepEqual(keys(preview), ['book.1', 'book.2']);
+    assert.equal(preview.get('book.1'), h.entries[0]);
+    assert.equal(h.ui.lastScan, report);
+    const native = { ...chapter, content: '新正文' };
+    const actual = await h.scan(query, { native: [native], trigger: 'regenerate' });
+    assert.equal(h.searches, 1);
+    assert.equal(actual.get('other.1'), native);
+    assert.equal(h.ui.lastScan.retained[0].entry, native);
+    assert.deepEqual(selected(h.ui.lastScan), ['book.1', 'book.2']);
+    h.changeChat('new');
+    await h.scan(query);
+    assert.equal(h.searches, 2);
+    h.settings.smartWorldInfo.enabled = false;
+    await h.scan(query);
+    h.settings.smartWorldInfo.enabled = true;
+    await h.scan(query);
+    assert.equal(h.searches, 3);
+});
+
+test('a repeated query rechecks eligibility even if the number of eligible entries stays the same', async () => {
+    const h = await makeHost();
+    const a = entry(1,'白夜'), b = entry(2,'白夜城');
+    h.entries = [a, b];
+    const scan = async (options, ids) => assert.deepEqual(keys(await h.scan(['白夜城'], options)), ids);
+    const effect = (type, uid) => ({ timedEffects: { isEffectActive: (t, e) => t === type && e.uid === uid } });
+    await scan(effect('delay', 1), ['book.2']);
+    await scan(effect('cooldown', 2), ['book.1']);
+    b.triggers = ['swipe'];
+    await scan({ trigger: 'swipe' }, ['book.2']);
+    await scan({}, ['book.1']);
+    b.triggers = [];
+    b.characterFilter = { names: ['other'], isExclude: false };
+    await scan({}, ['book.1']);
+    b.characterFilter.names = ['tester'];
+    await scan({}, ['book.2']);
+    b.selective = true;
+    b.keysecondary = ['密令'];
+    await scan({ dry: true }, ['book.1']);
+    b.keysecondary = ['白夜'];
+    await scan({ dry: true }, ['book.2']);
+    b.disable = true;
+    await scan({}, ['book.1']);
+    b.disable = false;
+    h.settings.smartWorldInfoPins = { 'book.2': true };
+    await scan({}, ['book.1', 'book.2']);
+    b.key = ['AM0002'];
+    await scan({}, ['book.1']);
+});
+
+test('equal-length edits, changed macros and follow-up context invalidate repeated queries', async () => {
+    const h = await makeHost();
+    h.entries = [entry(1, '旧物', '白瓷罗盘', { key: ['{{char}}'] }), entry(2, '新物')];
+    const text = ['tester 白瓷罗盘'];
+    assert.deepEqual(keys(await h.scan(text)), ['book.1']);
+    h.char = 'second';
+    await h.scan(text);
+    assert.equal(h.ui.lastScan.selected[0].hit.reason, 'phrase');
+    h.entries[0].content = '红铜印章';
+    assert.deepEqual(keys(await h.scan(text)), []);
+    const padding = '。'.repeat(200);
+    assert.deepEqual(keys(await h.scan([padding + '旧物'])), ['book.1']);
+    assert.deepEqual(keys(await h.scan([padding + '新物'])), ['book.2']);
+    assert.deepEqual(keys(await h.scan(['新物', '风声', '它呢？'])), ['book.2']);
+    assert.deepEqual(keys(await h.scan(['旧物', '风声', '它呢？'])), ['book.1']);
+    assert.deepEqual(keys(await h.scan(['风声', '它呢？'])), []);
+});
+
+test('metadata edits and manual overrides take effect on the same query', async () => {
+    const h = await makeHost();
+    const comment = text => `信物\n<!-- ACU_SKILL_META_START {"description":"${text}"} ACU_SKILL_META_END -->`;
+    h.entries = [entry(1, comment('白瓷罗盘'))];
+    const scan = async () => keys(await h.scan(['白瓷罗盘']));
+    assert.deepEqual(await scan(), ['book.1']);
+    h.entries[0].comment = comment('红铜印章');
+    assert.deepEqual(await scan(), []);
+    h.settings.smartWorldInfoCards = { 'book.1': { source: 'manual', brief: '白瓷罗盘' } };
+    assert.deepEqual(await scan(), ['book.1']);
+    h.settings.smartWorldInfoCards['book.1'].brief = '红铜印章';
+    assert.deepEqual(await scan(), []);
+    h.entries[0].comment = comment('白瓷罗盘');
+    assert.deepEqual(await scan(), []);
+    delete h.settings.smartWorldInfoCards['book.1'];
+    assert.deepEqual(await scan(), ['book.1']);
+});
+
+test('zero dynamic limit skips search while retaining pins and only activated native rows', async () => {
+    const h = await makeHost({ maxEntries: 0 });
+    const db = entry(3, '日志', '正文', { key: ['AM0001'] });
+    h.entries = [entry(1,'雪港'), entry(2,'世界规则'), db, entry(4,'日志二','正文',{ key: ['AM0002'] })];
+    const scan = () => h.scan(['雪港'], { native: [db, h.entries[0]] });
+    assert.deepEqual(keys(await scan()), ['book.2', 'book.3']);
+    assert.equal(h.searches, 0);
+    assert.match(h.ui.lastScan.rows[0].reason, /上限为 0/);
+    assert.equal(h.ui.lastScan.retained[0].entry, db);
+    h.settings.smartWorldInfo.maxEntries = 1;
+    assert.deepEqual(keys(await scan()), ['book.1', 'book.2', 'book.3']);
+    assert.equal(h.searches, 1);
 });

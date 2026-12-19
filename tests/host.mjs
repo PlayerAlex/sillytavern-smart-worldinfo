@@ -5,7 +5,7 @@ import * as engine from '../recall.js';
 
 const source = await readFile(new URL('../index.js', import.meta.url), 'utf8');
 export async function makeHost(options = {}, dom = null) {
-    const host = { entries: [], chat: [], chatId: 'test', char: 'tester', requests: 0, saves: 0 };
+    const host = { entries: [], chat: [], chatId: 'test', char: 'tester', requests: 0, saves: 0, searches: 0 };
     const events = {};
     const event_types = { WORLDINFO_SCAN_DONE: 'scan', CHAT_CHANGED: 'chat', APP_READY: 'ready' };
     const extension_settings = { smartWorldInfo: { enabled: true, mode: 'hybrid', ...options } };
@@ -29,13 +29,13 @@ export async function makeHost(options = {}, dom = null) {
         '/scripts/tags.js': { getTagKeyForEntity: () => null },
         '/scripts/utils.js': { escapeHtml: x => x.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'), getCharaFilename: () => host.char },
         '/scripts/popup.js': { Popup: class { constructor(root) { this.root = root; } show() { dom.body.append(this.root); } }, POPUP_TYPE: {} },
-        './recall.js': engine,
+        './recall.js': { ...engine, recall(...args) { host.searches++; return engine.recall(...args); } },
     };
     const context = vm.createContext({
         jQuery: callback => callback(), document: dom || { getElementById: () => null }, Map, Set, performance,
         fetch() { host.requests++; throw Error('Unexpected fetch'); },
     });
-    const plugin = new vm.SourceTextModule(source + '\nexport { lastScan, testRecall, reviewSummary, buildPopupHtml };', { context });
+    const plugin = new vm.SourceTextModule(source + '\nexport { lastScan, testRecall, renderRows, buildPopupHtml };', { context });
     await plugin.link(name => {
         const api = imports[name];
         return new vm.SyntheticModule(Object.keys(api), function () {

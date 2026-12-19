@@ -22,9 +22,11 @@ export function visibleText(text) {
         .replace(/<[^<>\n]{1,100}>|\{\{[^{}\n]+\}\}/g, ' ').replace(/^@@[^\n]*/gm, ' ').trim();
 }
 
+const RUNS = /[\u3400-\u9fff]{2,}|[a-z0-9][a-z0-9_-]+/gi;
+const maskDiscourse = text => text.replace(DISCOURSE, word => ' '.repeat(word.length));
+
 function* terms(text) {
-    const clean = text.replace(DISCOURSE, word => ' '.repeat(word.length));
-    for (const match of clean.matchAll(/[\u3400-\u9fff]+|[a-z0-9][a-z0-9_-]+/gi)) {
+    for (const match of maskDiscourse(text).matchAll(RUNS)) {
         const word = match[0];
         if (word.charCodeAt(0) < 0x3400) {
             if (!STOP.has(word.toLowerCase()) && !/^\d+$/.test(word)) yield [word, match.index];
@@ -43,10 +45,21 @@ function* terms(text) {
     }
 }
 
-// BM25F, in document order. Each posting list stores pairs of row id and weight.
-// A term appearing in several fields contributes once to the document frequency.
+// Index Han positions once. Materialize BM25F weights only for n-grams used
+// by a query, instead of allocating two tokens and posting lists per character.
 function buildPostings(rows) {
     const postings = new Map();
+    // Link positions in field order, reserving 0 for the end of a chain.
+    const size = rows.reduce((n, r) => n + r.names.length + r.description.length + r.body.length, 1);
+    const first = new Uint32Array(16384), last = new Uint32Array(16384);
+    const next = new Uint32Array(size), owner = new Uint32Array(size);
+    const sources = [];
+    let offset = 1;
+    const slot = (text, at) => (text.charCodeAt(at) * 31 + text.charCodeAt(at + 1)) & 16383;
+    function add(list, i, norm) {
+        if (list[list.length - 2] === i) list[list.length - 1] += norm;
+        else list.push(i, norm);
+    }
     const fields = [['names', 2.8, .35], ['description', 1.8, .5], ['body', 1, .65]].map(([key, weight, b]) => {
         const lengths = rows.map(row => row[key].length).filter(Boolean);
         const average = lengths.reduce((a, n) => a + n, 0) / (lengths.length || 1);
@@ -56,26 +69,55 @@ function buildPostings(rows) {
         for (const { key, weight, b, average } of fields) {
             if (!row[key]) continue;
             const norm = weight / (1 - b + b * row[key].length / average);
-            for (const [word] of terms(row[key])) {
-                const term = row.sensitive && /[a-z]/i.test(word) ? `=${word}` : word.toLowerCase();
-                const list = postings.get(term);
-                if (!list) postings.set(term, [i, norm]);
-                else if (list[list.length - 2] === i) list[list.length - 1] += norm;
-                else list.push(i, norm);
+            const text = maskDiscourse(row[key]);
+            const source = sources.push({ text, i, norm, offset }) - 1;
+            RUNS.lastIndex = 0;
+            let match;
+            while ((match = RUNS.exec(text))) {
+                if (text.charCodeAt(match.index) >= 0x3400) {
+                    for (let at = match.index; at + 1 < RUNS.lastIndex; at++) {
+                        const bucket = slot(text, at), pos = offset + at;
+                        owner[pos] = source;
+                        if (last[bucket]) next[last[bucket]] = pos;
+                        else first[bucket] = pos;
+                        last[bucket] = pos;
+                    }
+                } else {
+                    const word = match[0];
+                    if (STOP.has(word.toLowerCase()) || /^\d+$/.test(word)) continue;
+                    const term = row.sensitive && /[a-z]/i.test(word) ? `=${word}` : word.toLowerCase();
+                    if (!postings.has(term)) postings.set(term, []);
+                    add(postings.get(term), i, norm);
+                }
             }
+            offset += text.length;
         }
     }
     const maxIdf = Math.log((rows.length + 1) / 1.5);
-    for (const [term, list] of postings) {
+    function weight(list) {
         const df = list.length / 2;
-        if (rows.length >= 6 && df > rows.length * .45) {
-            postings.delete(term);
-            continue;
-        }
+        if (rows.length >= 6 && df > rows.length * .45) return undefined;
         const idf = Math.log((rows.length + 1) / (df + .5)) / maxIdf;
         for (let j = 1; j < list.length; j += 2) list[j] = idf * (2.2 * list[j]) / (1.2 + list[j]);
+        return list;
     }
-    return postings;
+    for (const [term, list] of postings) postings.set(term, weight(list));
+    function get(term) {
+        if (term.charCodeAt(0) < 0x3400 || postings.has(term)) return postings.get(term);
+        const start = first[slot(term, 0)];
+        if (!start) return;
+        const list = [];
+        for (let pos = start; pos; pos = next[pos]) {
+            const field = sources[owner[pos]];
+            // Verify every character, including the third one and bucket collisions.
+            if (field.text.startsWith(term, pos - field.offset)) add(list, field.i, field.norm);
+        }
+        if (!list.length) return; // Do not retain words absent from the book.
+        const result = weight(list);
+        postings.set(term, result);
+        return result;
+    }
+    return { get };
 }
 
 function wholeAt(text, start, length) {
@@ -121,7 +163,7 @@ export function buildRecallIndex(documents, parseRegex = () => null) {
             description: visibleText(doc.description).normalize('NFKC'), body: visibleText(doc.content).normalize('NFKC') };
     });
     for (const bucket of buckets.values()) bucket.sort((a, b) => b.name.length - a.name.length);
-    return { rows, buckets, patterns, postings: buildPostings(rows) };
+    return { rows, buckets, patterns, postings: null };
 }
 
 // Preserve offsets. A name alone cannot serve as body evidence, but it may
@@ -184,15 +226,16 @@ function informativePhrase(phrase, text, end) {
 
 // A repeated seed has the same possible quotes up to the next punctuation.
 // Do this once for the query, before fanning out to the posting list.
-function newPhraseContext(text, at, word, seen) {
+function newPhraseContext(text, at, word, seen, min) {
     const end = at + word.length;
     const left = text.slice(Math.max(0, at - MAX_PHRASE), at).match(/[\u3400-\u9fff]*$/)[0];
     const right = text.slice(end, end + MAX_PHRASE).match(/^[\u3400-\u9fff]*/)[0];
-    if (left.length + word.length + right.length < 4) return false;
+    const length = left.length + word.length + right.length;
+    if (length < min) return 0;
     const key = left + '\0' + word + '\0' + right;
-    if (seen.has(key)) return false;
+    if (seen.has(key)) return 0;
     seen.add(key);
-    return true;
+    return Math.min(length, MAX_PHRASE);
 }
 
 // Extend a real index hit in both directions in one field. The original text
@@ -201,7 +244,7 @@ function findPhrase(index, i, hits, text) {
     const row = index.rows[i];
     let best = '';
     for (const hit of hits) {
-        if (!hit.seed) continue;
+        if (hit.maxPhrase <= best.length) continue;
         const { at, word } = hit;
         for (const field of [row.description, row.body, row.names]) {
             for (let pos = field.indexOf(word); pos !== -1; pos = field.indexOf(word, pos + 1)) {
@@ -299,18 +342,20 @@ function lexicalHits(index, text, { rest, names }, eligible) {
     const candidates = new Map();
     const seen = new Set(), contexts = new Set();
     for (const [word, at, support] of terms(rest)) {
+        index.postings ??= buildPostings(index.rows);
         const lookups = /[a-z]/i.test(word) ? [word.toLowerCase(), `=${word}`] : [word];
         for (const term of lookups) {
             const list = index.postings.get(term);
             if (!list) continue;
             const repeated = seen.has(term);
             seen.add(term);
-            const seed = !support && word.charCodeAt(0) >= 0x3400 && newPhraseContext(text, at, word, contexts);
+            const maxPhrase = !support && word.charCodeAt(0) >= 0x3400
+                ? newPhraseContext(text, at, word, contexts, list.length === 2 ? 4 : 5) : 0;
             for (let j = 0; j < list.length; j += 2) {
                 const i = list[j];
                 if (eligible && !eligible.has(index.rows[i].key)) continue;
                 if (!candidates.has(i)) candidates.set(i, []);
-                candidates.get(i).push({ word, at, repeated, support, seed, unique: list.length === 2,
+                candidates.get(i).push({ word, at, repeated, support, maxPhrase, unique: list.length === 2,
                     weight: list[j + 1] * (word.length >= 3 ? 1.45 : 1) });
             }
         }

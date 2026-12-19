@@ -1,4 +1,4 @@
-// Smart World Info 4.1. The generation hook and the inspector share one selection.
+// The generation hook and the inspector share one selection.
 import {
     eventSource, event_types, saveSettingsDebounced, substituteParams, getCurrentChatId, this_chid,
 } from '/script.js';
@@ -61,7 +61,8 @@ function fixedReason(entry, title, s) {
         || /(?:^|[\s_·\-【(（])(?:头|尾|start|end|header|footer|wrapper)[】)）]?$/i.test(title))) return '结构标签';
     const card = extension_settings.smartWorldInfoCards?.[key];
     if (card?.source === 'manual' && s.categories.some(cat => card.category?.toLowerCase().includes(cat))) return '手写分类常驻';
-    const word = s.pinned.find(kw => title.toLowerCase().includes(kw));
+    const lower = title.toLowerCase();
+    const word = s.pinned.find(kw => lower.includes(kw));
     if (word) return `常驻标题词「${word}」`;
     if (s.raw.inheritLegacyConstant && entry.constant) return '沿用酒馆常驻';
     return '';
@@ -87,7 +88,6 @@ function expandKey(raw) {
 }
 
 function checkSecondaryKeys(text, entry) {
-    if (!entry.selective || !entry.keysecondary?.length) return true;
     const keys = entry.keysecondary.map(expandKey).filter(Boolean);
     if (!keys.length) return true;
     const match = key => {
@@ -103,34 +103,57 @@ function checkSecondaryKeys(text, entry) {
     }
 }
 
-function entryDescription(entry) {
-    const card = extension_settings.smartWorldInfoCards?.[entryKey(entry)];
-    if (card?.source === 'manual') return [card.card, card.brief].filter(Boolean).join('\n');
-    const meta = entry.comment?.match(/<!--\s*ACU_SKILL_META_START\s*([\s\S]*?)\s*ACU_SKILL_META_END\s*-->/i);
+function manualDescription(key) {
+    const card = extension_settings.smartWorldInfoCards?.[key];
+    return card?.source === 'manual' ? [card.card, card.brief].filter(Boolean).join('\n') : null;
+}
+
+function metadataDescription(comment) {
+    const meta = comment?.match(/<!--\s*ACU_SKILL_META_START\s*([\s\S]*?)\s*ACU_SKILL_META_END\s*-->/i);
     if (!meta) return '';
     try { return String(JSON.parse(meta[1]).description || ''); }
     catch { return ''; } // Malformed optional metadata does not invalidate the book.
 }
 
 function getRecallIndex(rows) {
-    // The host clones entries on each scan. Reuse only an identical corpus, including
-    // resolved macros, equal-length edits and matching flags. Eligibility is per turn.
-    const documents = rows.map(({ entry, key }) => {
-        const title = cleanTitle(entry).replace(/^(?:【[^】]{1,8}】|\[[^\]]{1,8}\]|(?:人物|角色|物品|势力|事件)\s*[:：])\s*(?=\S)/, '')
-            .replace(/^[\[\(【《「『（\s]+|[\]\)】》」』）\s]+$/g, '').trim();
-        return { key, title: title.length <= 48 ? title : '', keys: (entry.key || []).map(expandKey).filter(Boolean),
-            description: entryDescription(entry), content: String(entry.content || ''),
-            sensitive: entry.caseSensitive ?? world_info_case_sensitive,
-            whole: entry.matchWholeWords ?? (world_info_match_whole_words || undefined) };
-    });
+    // Compare the original comments before parsing metadata. ST clones entries
+    // each scan, so check full strings, resolved macros and matching flags.
+    const documents = rows.map(({ entry, key }) => ({
+        key, comment: entry.comment, manual: manualDescription(key), content: String(entry.content || ''),
+        keys: (entry.key || []).map(expandKey).filter(Boolean),
+        sensitive: entry.caseSensitive ?? world_info_case_sensitive,
+        whole: entry.matchWholeWords ?? (world_info_match_whole_words || undefined),
+    }));
     const unchanged = cachedRecall?.documents.length === documents.length && documents.every((doc, i) => {
         const prev = cachedRecall.documents[i];
-        return doc.key === prev.key && doc.title === prev.title && doc.content === prev.content
-            && doc.description === prev.description && doc.sensitive === prev.sensitive && doc.whole === prev.whole
+        return doc.key === prev.key && doc.comment === prev.comment && doc.content === prev.content
+            && doc.manual === prev.manual && doc.sensitive === prev.sensitive && doc.whole === prev.whole
             && doc.keys.length === prev.keys.length && doc.keys.every((key, j) => key === prev.keys[j]);
     });
-    if (!unchanged) cachedRecall = { documents, index: buildRecallIndex(documents, parseRegexFromString) };
-    return cachedRecall.index;
+    if (!unchanged) {
+        for (const doc of documents) {
+            const title = cleanTitle(doc).replace(/^(?:【[^】]{1,8}】|\[[^\]]{1,8}\]|(?:人物|角色|物品|势力|事件)\s*[:：])\s*(?=\S)/, '')
+                .replace(/^[\[\(【《「『（\s]+|[\]\)】》」』）\s]+$/g, '').trim();
+            doc.title = title.length <= 48 ? title : '';
+            doc.description = doc.manual ?? metadataDescription(doc.comment);
+        }
+        cachedRecall = { documents, index: buildRecallIndex(documents, parseRegexFromString) };
+    }
+    return cachedRecall;
+}
+
+function matchCorpus(rows, messages, eligible, chatId) {
+    // Only the current query and at most two preceding turns can affect recall.
+    // Keep one result, never the host's entry objects or native activations.
+    const cache = getRecallIndex(rows);
+    const query = messages.slice(0, 3);
+    const prev = cache.last;
+    if (prev && prev.chatId === chatId && query.length === prev.query.length
+        && query.every((text, i) => text === prev.query[i]) && eligible.size === prev.eligible.size
+        && rows.every(row => eligible.has(row.key) === prev.eligible.has(row.key))) return prev.hits;
+    const hits = recall(cache.index, query, eligible);
+    cache.last = { chatId, query, eligible, hits };
+    return hits;
 }
 
 // ACU can rename exports and temporarily turn an agent-selected row into a
@@ -178,7 +201,8 @@ function selectEntries(entries, messages, { trigger = 'normal', timed, native, s
     const s = settings();
     const rows = [], corpus = [], candidates = [], pinned = [], retained = [];
     const eligible = new Set(), seen = new Set();
-    const combined = messages.join('\n');
+    const chatId = getCurrentChatId();
+    let combined;
     for (const entry of entries) {
         if (!entry) continue;
         const key = entryKey(entry);
@@ -209,14 +233,19 @@ function selectEntries(entries, messages, { trigger = 'normal', timed, native, s
             if (!blocked) { row.state = 'pinned'; pinned.push(row); }
             continue;
         }
+        if (!s.limit) {
+            row.reason = blocked || '动态上限为 0，未检索';
+            continue;
+        }
         corpus.push(row);
         if (blocked) row.reason = blocked;
-        else if (!checkSecondaryKeys(combined, entry)) row.reason = '副关键词条件不满足';
+        else if (entry.selective && entry.keysecondary?.length
+            && !checkSecondaryKeys(combined ??= messages.join('\n'), entry)) row.reason = '副关键词条件不满足';
         else if (!entry.content?.trim()) row.reason = '正文为空';
         else eligible.add(key);
     }
     if (eligible.size && messages[0]) {
-        const hits = recall(getRecallIndex(corpus), messages, eligible);
+        const hits = matchCorpus(corpus, messages, eligible, chatId);
         for (const row of corpus) {
             const hit = hits.get(row.key);
             if (!hit) continue;
@@ -230,7 +259,7 @@ function selectEntries(entries, messages, { trigger = 'normal', timed, native, s
     const selected = candidates.slice(0, s.limit);
     for (const row of selected) row.state = 'selected';
     for (const row of candidates.slice(s.limit)) row.reason = `超出上限 · ${row.reason}`;
-    return { rows, selected, pinned, retained, limit: s.limit, source, chatId: getCurrentChatId(),
+    return { rows, selected, pinned, retained, limit: s.limit, source, chatId,
         query: messages[0]?.length > 160 ? messages[0].slice(0, 160) + '…' : messages[0] || '', elapsed: Math.round(performance.now() - started) };
 }
 
@@ -246,7 +275,10 @@ function onWorldInfoScanDone(args) {
     const pending = pendingScan;
     pendingScan = null;
     const s = settings();
-    if (!s.enabled) return;
+    if (!s.enabled) {
+        cachedRecall = null;
+        return;
+    }
     const live = pending && pending.chatId === getCurrentChatId() && Date.now() - pending.time < 30000;
     const native = args.activated.entries;
     // Decide once on the final pass, after native recursion. Keep original entry
@@ -275,24 +307,9 @@ async function testRecall(input = '') {
     return selectEntries(entries, messages, { source: single ? '单句测试' : '当前对话测试' });
 }
 
-// The review belongs to the displayed result only. It never feeds back into ranking.
-function reviewSummary(result, labels, checkedMisses = false) {
-    const chosen = result.selected.length;
-    const counts = { correct: 0, wrong: 0, missed: 0 };
-    for (const value of labels.values()) counts[value]++;
-    const checked = counts.correct + counts.wrong;
-    let summary = `已核对 ${checked}/${chosen} · 已标漏选 ${counts.missed}`;
-    if (checked === chosen) {
-        if (chosen) summary += ` · 查准率 ${counts.correct}/${chosen}（${Math.round(100 * counts.correct / chosen)}%）`;
-        const expected = counts.correct + counts.missed;
-        if (checkedMisses && expected) summary += ` · 按当前标注召回率 ${counts.correct}/${expected}（${Math.round(100 * counts.correct / expected)}%）`;
-    }
-    return summary;
-}
-
 function buildPopupHtml() {
     return `<section id="smart-wi-modal">
-        <header><strong>世界书召回</strong><span>本地匹配 · v4.1</span></header>
+        <header><strong>世界书召回</strong><span>本地匹配 · v4.2</span></header>
         <div class="swi-query">
             <textarea id="swi-query" class="text_pole" rows="2" aria-label="测试句子" placeholder="输入一句话单独测试，留空则用当前对话"></textarea>
             <div class="swi-actions">
@@ -316,45 +333,42 @@ function buildPopupHtml() {
 }
 
 function renderRows(target, rows) {
-    const { labels } = panel;
-    const pins = extension_settings.smartWorldInfoPins || {};
     target.innerHTML = rows.map(row => {
-        const i = row.index;
-        const { entry, hit, state } = row;
+        const { entry, hit } = row;
         const codes = row.reason === '数据库保护' ? entry.key?.filter(key => /^AM\d+$/i.test(String(key).trim())) : null;
         const evidence = hit ? `${hit.depth ? `前 ${hit.depth} 条 · ` : ''}${hit.words.map(word => `「${word}」`).join(' + ')}`
             : codes?.length ? `· 编号 ${codes.join('、')}` : '';
-        const current = labels.get(row.key);
-        const button = (action, name) => `<button type="button" data-review="${action}" aria-pressed="${current === action}">${name}</button>`;
-        const review = state === 'selected' ? button('correct', '正确') + button('wrong', '误选')
-            : state === 'skipped' && !entry.disable ? button('missed', '漏选') : '';
-        const pin = pins[row.key];
-        const canPin = state !== 'native' && !entry.disable && !entry.decorators?.includes('@@activate');
-        const description = entryDescription(entry);
-        return `<article class="swi-item" data-row="${i}">
-            <details><summary><b>${display(row.title)}</b> <small>${display(entry.world)} #${display(entry.uid)}</small></summary>
-                ${canPin ? `<label>处理方式 <select data-pin class="text_pole">
-                    <option value="auto">按常驻规则</option><option value="pin" ${pin === true ? 'selected' : ''}>始终常驻</option>
-                    <option value="dynamic" ${pin === false ? 'selected' : ''}>参与召回</option></select></label>` : ''}
-                ${entry.key?.length ? `<p>关键词 · ${display(entry.key.join('、'))}</p>` : ''}
-                ${description ? `<p>描述 · ${display(description)}</p>` : ''}
-                <pre>${display(entry.content || '正文为空')}</pre>
-            </details>
-            <div class="swi-proof">${display(row.reason)} ${display(evidence)}</div>
-            ${review ? `<div class="swi-review">${review}</div>` : ''}
-        </article>`;
+        return `<details class="swi-item" data-row="${row.index}">
+            <summary><b>${display(row.title)}</b> <small>${display(entry.world)} #${display(entry.uid)}</small>
+                <span class="swi-proof">${display(row.reason)} ${display(evidence)}</span>
+            </summary>
+        </details>`;
     }).join('') || '<small>没有符合条件的条目。</small>';
 }
 
+function showEntry(details, row) {
+    const { entry, state } = row;
+    const pin = extension_settings.smartWorldInfoPins?.[row.key];
+    const canPin = state !== 'native' && !entry.disable && !entry.decorators?.includes('@@activate');
+    const description = manualDescription(row.key) ?? metadataDescription(entry.comment);
+    details.insertAdjacentHTML('beforeend', `
+        ${canPin ? `<label>处理方式 <select data-pin class="text_pole">
+            <option value="auto">按常驻规则</option><option value="pin" ${pin === true ? 'selected' : ''}>始终常驻</option>
+            <option value="dynamic" ${pin === false ? 'selected' : ''}>参与召回</option></select></label>` : ''}
+        ${entry.key?.length ? `<p>关键词 · ${display(entry.key.join('、'))}</p>` : ''}
+        ${description ? `<p>描述 · ${display(description)}</p>` : ''}
+        <pre>${display(entry.content || '正文为空')}</pre>`);
+}
+
 function explainEmpty(result) {
-    if (!result.limit) return '当前召回上限为 0。';
+    if (!result.limit) return '动态上限为 0，本轮只保留常驻和酒馆接管的条目。';
     if (!result.query) return '输入一句话试试，或在聊天中发送消息后查看。';
     const ambiguous = result.rows.find(row => row.hit?.reason === 'ambiguous');
     if (ambiguous) return `前 ${ambiguous.hit.depth} 条消息里有多个可能的对象。试着补充名字或特征。`;
     const shared = result.rows.find(row => row.hit?.reason === 'shared');
     if (shared) return `多条记录共用「${shared.hit.words[0]}」。补充一个独有特征可以区分它们。`;
     const partial = result.rows.find(row => row.hit?.reason === 'partial');
-    if (partial) return `只找到「${partial.hit.words[0]}」等零散线索。点「查漏选」查看候选。`;
+    if (partial) return `只找到「${partial.hit.words[0]}」等零散线索。展开「未选条目」可查看原因。`;
     return '没有足够证据，未选入动态条目。';
 }
 
@@ -373,7 +387,6 @@ function renderSearch(showAll = false) {
 function showResult(result) {
     const { root } = panel;
     panel.result = result;
-    panel.labels = new Map();
     panel.testing = result !== lastScan;
     root.querySelector('#swi-last').disabled = !lastScan || !panel.testing;
     const box = root.querySelector('#swi-results');
@@ -386,16 +399,14 @@ function showResult(result) {
         <p class="swi-input">${display(result.query || '暂无可匹配的消息')}</p>
         ${panel.testing ? '<small>本地试算，实际生成还会检查冷却、延迟和触发类型。</small>' : ''}
         <div id="swi-selected"></div>
-        <div id="swi-stats" aria-live="polite">${reviewSummary(result, panel.labels)}</div>
-        <small>点标题看原文。标完选中项看查准率，核对完漏选看召回率。关闭或切换结果会清空标注。</small>
-        <details id="swi-find"><summary>查漏选 · 搜索未选条目</summary>
+        ${result.selected.length ? '<small>点条目查看原文和关键词。</small>' : ''}
+        <details id="swi-find"><summary>未选条目</summary>
             <input class="text_pole" type="search" id="swi-search" aria-label="查找未选条目" placeholder="按标题、关键词、书名或编号查找">
-            <label class="swi-done"><input type="checkbox" id="swi-done">已核对全部漏选</label>
             <small id="swi-count"></small> <button type="button" id="swi-more" hidden>显示全部</button>
             <div id="swi-omitted"></div>
         </details>
         <details id="swi-other"><summary>常驻 ${result.pinned.length} 条${panel.testing ? '' : ` · 酒馆保留 ${result.retained.length} 条${database}`}</summary>
-            <small>下列条目不占动态设定名额，也不计入查准率和召回率。${panel.testing ? '单独测试不模拟数据库绿灯，请在上次生成中核对。' : '酒馆保留项只列出本次扫描已激活的条目。'}</small>
+            <small>下列条目不占动态名额。${panel.testing ? '单独测试不模拟数据库绿灯，请在上次生成中核对。' : '酒馆保留项只列出本次扫描已激活的条目。'}</small>
             <div id="swi-extras"></div>
         </details>`;
     const list = box.querySelector('#swi-selected');
@@ -403,9 +414,12 @@ function showResult(result) {
     else list.innerHTML = `<p class="swi-empty">${display(explainEmpty(result))}</p>`;
     box.querySelector('#swi-search').addEventListener('input', () => renderSearch());
     box.querySelector('#swi-more').onclick = () => renderSearch(true);
-    box.querySelector('#swi-find').addEventListener('toggle', e => { if (e.target.open && panel?.result === result) renderSearch(); });
+    box.querySelector('#swi-find').addEventListener('toggle', e => {
+        if (e.target.open && panel?.result === result && !box.querySelector('#swi-omitted').childElementCount) renderSearch();
+    });
     box.querySelector('#swi-other').addEventListener('toggle', e => {
-        if (e.target.open && panel?.result === result) renderRows(box.querySelector('#swi-extras'), extras);
+        const list = box.querySelector('#swi-extras');
+        if (e.target.open && panel?.result === result && !list.childElementCount) renderRows(list, extras);
     });
 }
 
@@ -443,25 +457,14 @@ function openPanel() {
         if (lastScan) showResult(lastScan);
     };
     q('#swi-last').disabled = true;
-    q('#swi-results').addEventListener('click', e => {
-        const button = e.target.closest('[data-review]');
-        if (!button) return;
-        const article = button.closest('[data-row]');
-        const { result, labels } = panel;
-        const row = result.rows[article.dataset.row];
-        const label = button.dataset.review;
-        if (labels.get(row.key) === label) labels.delete(row.key);
-        else labels.set(row.key, label);
-        for (const btn of article.querySelectorAll('[data-review]')) btn.setAttribute('aria-pressed', String(labels.get(row.key) === btn.dataset.review));
-        if (label === 'missed') q('#swi-done').checked = false;
-        q('#swi-stats').textContent = reviewSummary(result, labels, q('#swi-done').checked);
-    });
+    // The toggle event does not bubble. Populate each row only on its first open.
+    q('#swi-results').addEventListener('toggle', e => {
+        const details = e.target;
+        if (!details.open || !details.matches('[data-row]') || details.childElementCount > 1) return;
+        showEntry(details, panel.result.rows[details.dataset.row]);
+    }, true);
     root.addEventListener('change', e => {
         const control = e.target;
-        if (control.id === 'swi-done') {
-            q('#swi-stats').textContent = reviewSummary(panel.result, panel.labels, control.checked);
-            return;
-        }
         if (control.matches('[data-pin]')) {
             const row = panel.result.rows[control.closest('[data-row]').dataset.row];
             const pins = extension_settings.smartWorldInfoPins ??= {};
@@ -506,8 +509,7 @@ function mountStrip() {
             const enabled = e.target.checked;
             if (s.override) saveOptions({ characterOverrides: { ...s.raw.characterOverrides, [s.charKey]: enabled ? 'on' : 'off' } });
             else saveOptions({ enabled });
-            pendingScan = null;
-            lastScan = null;
+            pendingScan = lastScan = cachedRecall = null;
             syncStrip();
         };
         strip.querySelector('button').onclick = openPanel;
